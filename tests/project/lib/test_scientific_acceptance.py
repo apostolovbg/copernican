@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import subprocess  # nosec B404 - fixed local independent readback command.
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -318,6 +320,144 @@ class ScientificAcceptanceHandoffTestCase(unittest.TestCase):
         self.assertEqual(screen["fine_x_e"][0], 0.91)
         self.assertFalse(screen["certifies_physical_matching"])
 
+    def test_native_products_reuse_verified_content_with_distinct_records(
+        self,
+    ):
+        """Retries retain independent manifests without duplicating arrays."""
+
+        import numpy
+
+        from copernican.lib.likelihoods.cmb import evidence_assets
+
+        identity = {"physical": "physical-a", "numerical": "numerical-a"}
+        payload = {
+            "state": numpy.arange(24.0).reshape(4, 6)[:, ::2],
+            "details": [numpy.array([1, 2], dtype=numpy.int32), "base"],
+        }
+        retain = scientific_acceptance._retain_native_product
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(
+                evidence_assets,
+                "write_array_products",
+                wraps=evidence_assets.write_array_products,
+            ) as write:
+                first = retain(root, "attempt-a/native", identity, payload)
+                second = retain(
+                    root,
+                    "attempt-b/native",
+                    identity,
+                    {"details": payload["details"], "state": payload["state"]},
+                )
+                self.assertEqual(write.call_count, 1)
+            self.assertNotEqual(first["path"], second["path"])
+            first_manifest = evidence_assets.read_json_artifact(root, first)
+            second_manifest = evidence_assets.read_json_artifact(root, second)
+            self.assertEqual(
+                first_manifest["binary"], second_manifest["binary"]
+            )
+            loaded = evidence_assets.read_array_products(
+                root, second, materialize=True
+            )
+            numpy.testing.assert_array_equal(loaded["state"], payload["state"])
+            numpy.testing.assert_array_equal(
+                loaded["details"][0], payload["details"][0]
+            )
+            changed = retain(
+                root,
+                "attempt-c/native",
+                identity,
+                {**payload, "state": payload["state"] + 1},
+            )
+            other_identity = retain(
+                root,
+                "attempt-d/native",
+                {**identity, "numerical": "numerical-b"},
+                payload,
+            )
+            other_physical = retain(
+                root,
+                "attempt-e/native",
+                {**identity, "physical": "physical-b"},
+                payload,
+            )
+            self.assertNotEqual(
+                evidence_assets.read_json_artifact(root, changed)["binary"],
+                first_manifest["binary"],
+            )
+            self.assertNotEqual(
+                evidence_assets.read_json_artifact(root, other_identity)[
+                    "binary"
+                ],
+                first_manifest["binary"],
+            )
+            self.assertNotEqual(
+                evidence_assets.read_json_artifact(root, other_physical)[
+                    "binary"
+                ],
+                first_manifest["binary"],
+            )
+            with self.assertRaisesRegex(ValueError, "finite"):
+                retain(
+                    root,
+                    "invalid/native",
+                    identity,
+                    {"x": numpy.array([numpy.nan])},
+                )
+
+    def test_native_array_digest_matches_c_order_bytes_for_large_views(self):
+        """Stream hashes preserve bytes for both array layouts."""
+
+        import numpy
+
+        base = numpy.arange(1_100_004, dtype=numpy.float64).reshape(2, 550_002)
+        arrays = (base, base[:, ::2], numpy.asfortranarray(base))
+        for array in arrays:
+            with self.subTest(shape=array.shape, strides=array.strides):
+                expected = hashlib.sha256(array.tobytes(order="C")).hexdigest()
+                self.assertEqual(
+                    scientific_acceptance._native_array_sha256(array),
+                    expected,
+                )
+
+    def test_native_product_reuse_rejects_forgery_and_corruption(self):
+        """A valid unrelated archive and a damaged archive both fail closed."""
+
+        import numpy
+
+        from copernican.lib.likelihoods.cmb import evidence_assets
+
+        identity = {"physical": "physical-a", "numerical": "numerical-a"}
+        payload = {"state": numpy.array([1.0, 2.0])}
+        retain = scientific_acceptance._retain_native_product
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = retain(root, "attempt-a/native", identity, payload)
+            original = evidence_assets.read_json_artifact(root, first)
+            shared_path = next(root.glob("shared-native-products/*.json"))
+            unrelated = evidence_assets.write_array_products(
+                root, "unrelated", {"state": numpy.array([3.0, 4.0])}
+            )
+            wrong = evidence_assets.read_json_artifact(root, unrelated)
+            evidence_assets.write_json_artifact(
+                root, shared_path.relative_to(root), wrong
+            )
+            with self.assertRaisesRegex(ValueError, "content identity"):
+                retain(root, "attempt-b/native", identity, payload)
+            numpy.testing.assert_array_equal(
+                evidence_assets.read_array_products(
+                    root, first, materialize=True
+                )["state"],
+                payload["state"],
+            )
+            evidence_assets.write_json_artifact(
+                root, shared_path.relative_to(root), original
+            )
+            (root / original["binary"]["path"]).write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "binary digest"):
+                retain(root, "attempt-c/native", identity, payload)
+            self.assertFalse((root / "attempt-c/native.json").exists())
+
     def test_matching_quadrature_requires_the_actual_projected_transfers(self):
         """An equal integral from another source cannot replace this one."""
 
@@ -590,8 +730,12 @@ class ScientificAcceptanceHandoffTestCase(unittest.TestCase):
 
         import numpy
 
-        from copernican.lib.likelihoods.cmb import cmb, evidence_assets
-        from copernican.lib.likelihoods.cmb.runtime import evidence
+        from copernican.lib.likelihoods.cmb import (
+            cmb,
+            durable_history,
+            evidence_assets,
+        )
+        from copernican.lib.likelihoods.cmb.runtime import adaptive, evidence
 
         runtime = {"model_name": "failure_fixture"}
         physical_inputs = scientific_acceptance.completion_physical_inputs(
@@ -604,9 +748,51 @@ class ScientificAcceptanceHandoffTestCase(unittest.TestCase):
             "workload": "full_spectrum",
         }
         case_id = "fixture:initial"
-        payload = {"state": numpy.arange(4.0)}
+
+        def tier(count, offset):
+            """Keep distinct evolution grids and actual source samples."""
+
+            eta = numpy.linspace(0.0, 4.0, count)
+            source_eta = numpy.linspace(0.0, 4.0, 9)
+            return {
+                "evolution_eta": eta,
+                "evolution_histories": {
+                    "state_a": numpy.sin(eta) + offset,
+                    "state_b": numpy.cos(eta),
+                },
+                "source_eta": source_eta,
+                "source_arrays": {
+                    "temperature": numpy.sin(source_eta) + offset,
+                    "polarization": numpy.cos(source_eta),
+                },
+                "source_histories": {"state_a": numpy.sin(source_eta)},
+            }
+
+        payload = {
+            "k": 0.1,
+            "coarse": tier(5, 0.02),
+            "intermediate": tier(9, 0.01),
+            "base": tier(17, 0.0),
+            "comparison": {
+                "relative_tolerance": 0.01,
+                "absolute_tolerance": 1e-12,
+                "feature_eta": {"recombination": 2.0},
+                "relative_scale": "history_amplitude",
+            },
+        }
+        work_roots = []
 
         def failing_solve(*args, **kwargs):
+            store = durable_history.active_durable_histories()
+            work_roots.append(None if store is None else store.root)
+            if store is not None:
+                store.set(
+                    ("temporary-history",),
+                    {
+                        "eta": numpy.array([0.0, 1.0]),
+                        "state:a": numpy.ones(2),
+                    },
+                )
             evidence.publish_completed_cmb_products(
                 "native_refinement", payload
             )
@@ -678,6 +864,68 @@ class ScientificAcceptanceHandoffTestCase(unittest.TestCase):
                             model_filename="fixture", plugin=object()
                         )
                     ],
+                    retain_native_histories=True,
+                    retain_work_cache=True,
+                    retain_failed_diagnostics=True,
+                )
+                repeated = scientific_acceptance.run_completion_point(
+                    root,
+                    case_id,
+                    contract=contract,
+                    model_records=[
+                        SimpleNamespace(
+                            model_filename="fixture", plugin=object()
+                        )
+                    ],
+                    retain_native_histories=True,
+                    retain_work_cache=True,
+                    retain_failed_diagnostics=True,
+                )
+                compact = scientific_acceptance.run_completion_point(
+                    root,
+                    case_id,
+                    contract=contract,
+                    model_records=[
+                        SimpleNamespace(
+                            model_filename="fixture", plugin=object()
+                        )
+                    ],
+                    retain_failed_diagnostics=True,
+                )
+                compact_resumable = scientific_acceptance.run_completion_point(
+                    root,
+                    case_id,
+                    contract=contract,
+                    model_records=[
+                        SimpleNamespace(
+                            model_filename="fixture", plugin=object()
+                        )
+                    ],
+                    retain_work_cache=True,
+                    retain_failed_diagnostics=True,
+                )
+                pruned = scientific_acceptance.run_completion_point(
+                    root,
+                    case_id,
+                    contract=contract,
+                    model_records=[
+                        SimpleNamespace(
+                            model_filename="fixture", plugin=object()
+                        )
+                    ],
+                )
+                limited = scientific_acceptance.run_completion_point(
+                    root,
+                    case_id,
+                    contract=contract,
+                    model_records=[
+                        SimpleNamespace(
+                            model_filename="fixture", plugin=object()
+                        )
+                    ],
+                    retain_native_histories=True,
+                    retain_failed_diagnostics=True,
+                    max_observation_bytes=1,
                 )
             self.assertFalse(result["accepted"])
             self.assertFalse(result["completion_accepted"])
@@ -691,7 +939,19 @@ class ScientificAcceptanceHandoffTestCase(unittest.TestCase):
                 root, result["observations"][0]["artifact"], materialize=True
             )
             numpy.testing.assert_array_equal(
-                retained["state"], payload["state"]
+                retained["base"]["evolution_histories"]["state_a"],
+                payload["base"]["evolution_histories"]["state_a"],
+            )
+            first_artifact = result["observations"][0]["artifact"]
+            next_artifact = repeated["observations"][0]["artifact"]
+            self.assertNotEqual(first_artifact["path"], next_artifact["path"])
+            self.assertEqual(
+                evidence_assets.read_json_artifact(root, first_artifact)[
+                    "binary"
+                ]["sha256"],
+                evidence_assets.read_json_artifact(root, next_artifact)[
+                    "binary"
+                ]["sha256"],
             )
             producer = next(root.glob("cases/*/*/producer.json"))
             self.assertEqual(
@@ -701,6 +961,116 @@ class ScientificAcceptanceHandoffTestCase(unittest.TestCase):
                 json.loads(producer.read_text())["source_identity"],
                 result["source_identity"],
             )
+            self.assertEqual(work_roots[:2], [root, root])
+            self.assertIsNone(work_roots[2])
+            self.assertEqual(work_roots[3], root)
+            self.assertEqual(
+                compact["retention"]["native_refinement"],
+                "source_histories_only",
+            )
+            self.assertEqual(compact["retention"]["work_cache"], "disabled")
+            self.assertEqual(
+                compact_resumable["retention"]["work_cache"], "persistent"
+            )
+            self.assertEqual(
+                pruned["observations"][0]["retention"],
+                "pruned_unsuccessful_attempt",
+            )
+            former = pruned["observations"][0]["former_artifact"]
+            self.assertFalse((root / former["path"]).exists())
+            self.assertEqual(
+                limited["observations"][0]["retention"],
+                "omitted_storage_limit",
+            )
+            self.assertNotIn("artifact", limited["observations"][0])
+            self.assertNotIn("durable_histories", compact)
+            self.assertIn("durable_histories", compact_resumable)
+            self.assertIn(
+                "independent native-state history readback",
+                compact["incomplete_requirements"],
+            )
+            compact_entry = compact["observations"][0]["artifact"]
+            compact_raw = evidence_assets.read_array_products(
+                root, compact_entry, materialize=True
+            )
+            self.assertFalse(compact_raw["native_state_histories_retained"])
+            self.assertEqual(
+                compact_raw["state_names"], ["state_a", "state_b"]
+            )
+            for label in ("coarse", "intermediate", "base"):
+                self.assertNotIn("evolution_histories", compact_raw[label])
+                self.assertNotIn("source_histories", compact_raw[label])
+                numpy.testing.assert_array_equal(
+                    compact_raw[label]["source_arrays"]["temperature"],
+                    payload[label]["source_arrays"]["temperature"],
+                )
+            recomputed = scientific_acceptance.read_compact_native_refinement(
+                root, compact_entry
+            )
+            expected = adaptive.estimate_history_convergence(
+                payload["intermediate"]["source_eta"],
+                payload["intermediate"]["source_arrays"],
+                payload["base"]["source_eta"],
+                payload["base"]["source_arrays"],
+                **payload["comparison"],
+            )
+            self.assertEqual(
+                recomputed["source_comparisons"]["intermediate_to_base"][
+                    "relative_error"
+                ],
+                expected.relative_error,
+            )
+            self.assertFalse(recomputed["native_state_readback_available"])
+            self.assertFalse(recomputed["scientific_acceptance"])
+            code = (
+                "import json,sys; from pathlib import Path; "
+                "from tests.project.lib.scientific_acceptance import "
+                "read_compact_native_refinement; "
+                "print(json.dumps(read_compact_native_refinement("
+                "Path(sys.argv[1]),json.loads(sys.argv[2]))))"
+            )
+            readback = subprocess.run(  # nosec B603 - fixed local command.
+                [
+                    sys.executable,
+                    "-c",
+                    code,
+                    str(root),
+                    json.dumps(compact_entry),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(json.loads(readback.stdout), recomputed)
+            malformed = copy.deepcopy(compact_raw)
+            malformed["native_state_histories_retained"] = True
+            with self.assertRaisesRegex(ValueError, "availability"):
+                scientific_acceptance._validate_compact_native_refinement(
+                    malformed
+                )
+            malformed = copy.deepcopy(compact_raw)
+            malformed["coarse"]["evolution_eta"] = malformed["intermediate"][
+                "evolution_eta"
+            ]
+            with self.assertRaisesRegex(ValueError, "not distinct"):
+                scientific_acceptance._validate_compact_native_refinement(
+                    malformed
+                )
+            malformed = copy.deepcopy(compact_raw)
+            malformed["base"]["source_arrays"].pop("temperature")
+            with self.assertRaisesRegex(ValueError, "different names"):
+                scientific_acceptance._validate_compact_native_refinement(
+                    malformed
+                )
+            compact_manifest = evidence_assets.read_json_artifact(
+                root, compact_entry
+            )
+            (root / compact_manifest["binary"]["path"]).write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "binary digest"):
+                scientific_acceptance.read_compact_native_refinement(
+                    root, compact_entry
+                )
             with (
                 mock.patch.object(
                     scientific_acceptance,
@@ -897,6 +1267,100 @@ class ScientificAcceptanceHandoffTestCase(unittest.TestCase):
             self.assertTrue(report["preflight_ready"])
             self.assertFalse(report["accepted"])
             self.assertFalse(report["scientific_acceptance"])
+
+    def test_abandoned_attempt_cleanup_respects_live_and_retained_work(self):
+        """An exited producer is cleaned without touching a live attempt."""
+
+        import numpy
+
+        from copernican.lib.likelihoods.cmb import evidence_assets
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            _exclusive_file_lease,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, cleanup, accepted in (
+                ("abandoned", True, False),
+                ("retained", False, False),
+                ("successful", True, True),
+            ):
+                prefix = f"cases/case/{name}"
+                evidence_assets.write_json_artifact(
+                    root,
+                    f"{prefix}/producer.json",
+                    {"retention": {"cleanup_on_failure": cleanup}},
+                )
+                evidence_assets.write_array_products(
+                    root, f"{prefix}/products/observation", numpy.arange(5.0)
+                )
+                if accepted:
+                    evidence_assets.write_json_artifact(
+                        root,
+                        f"{prefix}/report.json",
+                        {"parity_accepted": True},
+                    )
+            active = root / "cases/case/abandoned/.attempt.lock"
+            with _exclusive_file_lease(active):
+                scientific_acceptance._cleanup_abandoned_attempts(root)
+                self.assertTrue((active.parent / "products").exists())
+            scientific_acceptance._cleanup_abandoned_attempts(root)
+            self.assertFalse((active.parent / "products").exists())
+            sidecar = json.loads(
+                (active.parent / "pruned-products.json").read_text()
+            )
+            self.assertEqual(sidecar["status"], "pruned")
+            self.assertEqual(len(sidecar["unavailable_products"]), 2)
+            self.assertTrue((root / "cases/case/retained/products").exists())
+            self.assertTrue((root / "cases/case/successful/products").exists())
+
+    def test_completion_cli_passes_independent_retention_options(self):
+        """Full diagnostics and restart files are separately requested."""
+
+        report = {"completion_accepted": False}
+        with (
+            mock.patch.object(
+                scientific_acceptance,
+                "run_completion_point",
+                return_value=report,
+            ) as run,
+            mock.patch("builtins.print"),
+        ):
+            status = scientific_acceptance.main(
+                [
+                    "--completion-point",
+                    "fixture:initial",
+                    "--retain-work-cache",
+                ]
+            )
+        self.assertEqual(status, 1)
+        self.assertFalse(run.call_args.kwargs["retain_native_histories"])
+        self.assertTrue(run.call_args.kwargs["retain_work_cache"])
+        self.assertFalse(run.call_args.kwargs["retain_failed_diagnostics"])
+        self.assertEqual(
+            run.call_args.kwargs["max_observation_bytes"], 1024**3
+        )
+        with (
+            mock.patch("sys.stderr"),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            scientific_acceptance.main(
+                ["--completion-preflight", "--retain-native-histories"]
+            )
+        self.assertEqual(caught.exception.code, 2)
+        with (
+            mock.patch("sys.stderr"),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            scientific_acceptance.main(
+                [
+                    "--completion-point",
+                    "fixture:initial",
+                    "--observation-limit-mib",
+                    "0",
+                ]
+            )
+        self.assertEqual(caught.exception.code, 2)
 
     def test_development_cli_reports_cost_without_rejecting_passing_tests(
         self,

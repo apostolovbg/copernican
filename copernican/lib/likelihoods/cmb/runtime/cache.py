@@ -13,9 +13,46 @@ import numpy
 
 from copernican.lib.cmb_identity import CCMBS_ID
 
+from ..durable_history import NORMALIZED_HISTORY_SCALES
 from .history_store import active_source_history_store, retain_source_histories
+from .scaled_arithmetic import NormalizedHistories
 
 _CacheValue = TypeVar("_CacheValue")
+
+# Stage values can be recomputed exactly; retain only recent coordinates.
+_STAGE_CONTEXT_CACHE_LIMIT = 512
+
+
+class _StageContextCache(OrderedDict):
+    """Bound request-local stage contexts without changing their values."""
+
+    def __init__(self, *, limit: int | None = None) -> None:
+        """Set the maximum number of recent stage coordinates."""
+
+        super().__init__()
+        self.limit = (
+            _STAGE_CONTEXT_CACHE_LIMIT if limit is None else int(limit)
+        )
+        if self.limit < 1:
+            raise ValueError("Stage context cache limit must be positive")
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        """Return a stage value and mark it as recently used."""
+
+        try:
+            value = super().__getitem__(key)
+        except KeyError:
+            return default
+        self.move_to_end(key)
+        return value
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        """Retain a stage value and evict the least recently used entry."""
+
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        if len(self) > self.limit:
+            self.popitem(last=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,26 +484,42 @@ def set_cmb_evolution_history(
     eta: numpy.ndarray,
     histories: Mapping[str, numpy.ndarray],
 ) -> None:
-    """Keep selected actual RK histories within this refinement lifetime."""
+    """Keep exact native state histories within this refinement lifetime."""
 
     store = active_source_history_store()
     if store is not None:
-        store.set(
-            ("native_evolution_history", key),
-            {
+        if isinstance(histories, NormalizedHistories):
+            names = sorted(histories.normalized)
+            values = {
+                f"state:{name}": histories.normalized[name] for name in names
+            }
+            scales = numpy.asarray(
+                [histories.scales[histories._indices[name]] for name in names],
+                dtype=float,
+            )
+            products = {
+                "eta": eta,
+                **values,
+                NORMALIZED_HISTORY_SCALES: scales,
+            }
+        else:
+            products = {
                 "eta": eta,
                 **{
                     f"state:{name}": values
                     for name, values in histories.items()
                 },
-            },
+            }
+        store.set(
+            ("native_evolution_history", key),
+            products,
         )
 
 
 def get_cmb_evolution_history(
     key: Any,
-) -> tuple[numpy.ndarray, dict[str, numpy.ndarray]] | None:
-    """Read selected raw histories without reusing their certificates."""
+) -> tuple[numpy.ndarray, Mapping[str, Any]] | None:
+    """Read retained native histories without reusing their certificates."""
 
     store = active_source_history_store()
     if store is None:
@@ -474,6 +527,12 @@ def get_cmb_evolution_history(
     retained = store.get(("native_evolution_history", key))
     if retained is None:
         return None
+    if NORMALIZED_HISTORY_SCALES in retained:
+        names = sorted(name for name in retained if name.startswith("state:"))
+        histories = {name[6:]: retained[name] for name in names}
+        return retained["eta"], NormalizedHistories(
+            histories, retained[NORMALIZED_HISTORY_SCALES]
+        )
     return retained["eta"], {
         name[6:]: values
         for name, values in retained.items()

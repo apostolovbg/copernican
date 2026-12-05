@@ -1,6 +1,7 @@
 """Focused tests for the declared CMB evolution module."""
 
 import ast
+import tempfile
 import unittest
 from dataclasses import replace
 from itertools import product
@@ -10,6 +11,7 @@ from unittest import mock
 
 import numpy
 from scipy.integrate import quad
+from scipy.interpolate import PchipInterpolator
 from scipy.linalg import expm
 
 from copernican.lib.likelihoods.cmb.runtime import background, cache, evolution
@@ -248,6 +250,134 @@ class EvolutionModuleTestCase(unittest.TestCase):
             self.assertEqual(actual[2], uninterrupted[2])
             self.assertTrue(calls)
             self.assertGreaterEqual(min(calls), 3)
+
+    def test_blocked_mirror_resumes_multimode_rk_and_interpolates(self):
+        """A partial checkpoint and retained blocks preserve actual states."""
+
+        from copernican.lib.likelihoods.cmb import durable_history
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+
+        eta = numpy.linspace(0.0, 1.0, 9)
+        initial = numpy.array([[1.0, 0.2, -0.1], [0.7, -0.1, 0.3]])
+        required = numpy.ones((2, 8), dtype=int)
+        required[:, 2] = (1, 4)
+        required[:, 5] = (4, 1)
+        options = {
+            "required_substeps": required,
+            "active_intervals": numpy.ones((2, 8), dtype=bool),
+            "rhs": lambda states, **kwargs: -states,
+            "split_interval_ratio": 1.0,
+        }
+        baseline = evolution._integrate_batched_rk4(initial, eta, **options)
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+
+        @history_store.with_native_history_storage
+        def interrupted(directory):
+            with (
+                durable_history.retain_durable_histories(
+                    directory, identity, "cases/first"
+                ) as durable,
+                history_store.retain_source_histories(max_bytes=0),
+            ):
+                checkpoint = durable_history.RKCheckpoint(
+                    durable, ("two-modes",), interval_seconds=0
+                )
+                original_record = checkpoint.record
+
+                def stop_at_partial_block(histories, interval, stats):
+                    original_record(histories, interval, stats)
+                    if interval == 2:
+                        mirror = history_store._native_history_mirror(
+                            histories
+                        )
+                        self.assertEqual(mirror.filled, 1)
+                        raise InterruptedError("partial block checkpoint")
+
+                checkpoint.record = stop_at_partial_block
+                with self.assertRaisesRegex(InterruptedError, "partial block"):
+                    evolution._integrate_batched_rk4(
+                        initial, eta, checkpoint=checkpoint, **options
+                    )
+
+        @history_store.with_native_history_storage
+        def resume(directory):
+            with (
+                durable_history.retain_durable_histories(
+                    directory, identity, "cases/resume"
+                ) as durable,
+                history_store.retain_source_histories(max_bytes=0) as store,
+            ):
+                checkpoint = durable_history.RKCheckpoint(
+                    durable, ("two-modes",), interval_seconds=0
+                )
+                actual = evolution._integrate_batched_rk4(
+                    initial, eta, checkpoint=checkpoint, **options
+                )
+                histories = actual[0]
+                mirror = history_store._native_history_mirror(histories)
+                self.assertTrue(mirror.finished)
+                self.assertEqual(checkpoint.restored_intervals, 2)
+                numpy.testing.assert_array_equal(histories, baseline[0])
+                numpy.testing.assert_array_equal(actual[1], baseline[1])
+                self.assertEqual(actual[2], baseline[2])
+                target = numpy.linspace(0.0, 1.0, 15)
+                with (
+                    mock.patch.object(
+                        evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 12
+                    ),
+                    mock.patch.object(
+                        durable_history,
+                        "_write_mapped_histories",
+                        wraps=durable_history._write_mapped_histories,
+                    ) as writer,
+                ):
+                    for mode in range(2):
+                        states = {
+                            f"s{column}": histories[mode, :, column]
+                            for column in range(3)
+                        }
+                        sampled = evolution._interpolate_declared_histories(
+                            eta,
+                            states,
+                            target,
+                            native_rows=histories[mode],
+                            native_columns=(0, 1, 2),
+                        )
+                        reference = evolution._interpolate_declared_histories(
+                            eta, states, target
+                        )
+                        for name in states:
+                            numpy.testing.assert_array_equal(
+                                sampled[name], reference[name]
+                            )
+                        views = {
+                            "eta": eta,
+                            **{
+                                f"state:{name}": value
+                                for name, value in states.items()
+                            },
+                        }
+                        store.set(("mode", mode), views)
+                        loaded = store.get(("mode", mode))
+                        for name in views:
+                            self.assertEqual(
+                                loaded[name].tobytes(), views[name].tobytes()
+                            )
+                    self.assertEqual(writer.call_count, 2)
+                    self.assertTrue(
+                        all(
+                            call.kwargs["mirror"]
+                            for call in writer.call_args_list
+                        )
+                    )
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(history_store, "_MIRROR_BLOCK_CELLS", 12),
+        ):
+            interrupted(directory)
+            resume(directory)
 
     def test_split_rejoins_independent_collision_and_relaxation_histories(
         self,
@@ -496,6 +626,72 @@ class EvolutionModuleTestCase(unittest.TestCase):
                 scale_factor=epochs,
             )
 
+    def test_background_q_context_matches_full_neutrino_density_moments(self):
+        """Background-only q moments preserve exact massive closure values."""
+        family = SimpleNamespace(
+            momentum_grid="massive_q",
+            physical_role="massive_neutrino",
+            phase_space={
+                "distribution": "fermi_dirac",
+                "mass_parameter": "mass",
+                "multiplicity_parameter": "count",
+                "temperature_ratio": "ratio",
+                "relativistic_density": "early_density",
+            },
+        )
+        perturbation_data = SimpleNamespace(
+            hierarchy_families={"massive_species": family},
+            numerics={
+                "momentum_grids": {
+                    "massive_q": {
+                        "count": 128,
+                        "q_min": 0.0001,
+                        "q_max": 40.0,
+                    }
+                }
+            },
+            accuracy_controls={},
+        )
+        physical = SimpleNamespace(
+            hubble_ratio=0.7,
+            Omega_nu0=1e-3,
+            Neff=3.0,
+            Tcmb_K=2.7,
+        )
+        parameters = {
+            "mass": 0.06,
+            "count": 1.0,
+            "num_massive_neutrinos": 1.0,
+            "ratio": (4.0 / 11.0) ** (1.0 / 3.0),
+            "early_density": 1e-5,
+        }
+        for scale in (
+            0.5,
+            numpy.asarray((1e-4, 1e-3, 0.01, 0.1, 0.5, 1.0)),
+        ):
+            with self.subTest(scale_shape=numpy.asarray(scale).shape):
+                full = evolution._declared_momentum_grid_context(
+                    perturbation_data,
+                    model_parameters=parameters,
+                    physical_params=physical,
+                    scale_factor=scale,
+                )
+                background = evolution._declared_momentum_grid_context(
+                    perturbation_data,
+                    model_parameters=parameters,
+                    physical_params=physical,
+                    scale_factor=scale,
+                    background_only=True,
+                )
+                for name in (
+                    "massive_neutrino_density_fraction",
+                    "massive_neutrino_density_today",
+                    "massive_neutrino_rest_density_today",
+                ):
+                    numpy.testing.assert_array_equal(
+                        background[name], full[name]
+                    )
+
     def test_kinetic_law_rebinding_invalidates_only_bound_distribution(self):
         law = {
             "distribution": "maxwell_boltzmann",
@@ -547,6 +743,453 @@ class EvolutionModuleTestCase(unittest.TestCase):
         self.assertAlmostEqual(
             warmer.temperature_eV / changed.temperature_eV, 1.5
         )
+
+    def test_interpolate_declared_histories_retains_normalized_values(self):
+        """Interpolate moments before restoring their tiny scales."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        grid = numpy.array([0.0, 1.0, 2.0])
+        target = numpy.array([0.5, 1.5])
+        state = numpy.array([0.25, 0.5, 0.75])
+        tiny = numpy.nextafter(0.0, 1.0)
+        histories = NormalizedHistories({"x": state}, [tiny])
+        actual = evolution._interpolate_declared_histories(
+            grid, histories, target
+        )
+        expected = evolution._interpolate_declared_histories(
+            grid, {"x": state}, target
+        )
+        self.assertIsInstance(actual, NormalizedHistories)
+        numpy.testing.assert_array_equal(actual.normalized["x"], expected["x"])
+        self.assertGreater(float((actual["x"] * 1.0e300).as_float()[0]), 0.0)
+
+    def test_resolve_scaled_graph_context_retains_derivative_and_source(self):
+        """Resolve an amplified subnormal history and its derivative."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+            ScaledContext,
+        )
+
+        grid = numpy.array([0.0, 0.5, 1.0])
+        tiny = numpy.nextafter(0.0, 1.0)
+        context = ScaledContext({})
+        context["x"] = ScaledArray(grid + 0.25) * ScaledArray(tiny)
+        derivative = SimpleNamespace(
+            output_name="x_eta",
+            variable="x",
+            slot_name="x",
+            wrt="eta",
+            order=1,
+        )
+        source = SimpleNamespace(
+            output_name="source",
+            dependencies=("x_eta",),
+            compiled_expression=SimpleNamespace(expression="1e300*x_eta"),
+        )
+        plan = SimpleNamespace(
+            derivative_steps=(derivative,),
+            value_steps=(source,),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        result = evolution._resolve_scaled_graph_context(
+            context, plan, eta_grid=grid
+        )
+        numpy.testing.assert_allclose(
+            result["source"].as_float(), tiny * 1e300, rtol=1e-14, atol=0.0
+        )
+
+    def test_bounded_scaled_graph_recomputes_evicted_fanout(self):
+        """Keep a high-fan-out graph within its retained-memory budget."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+            ScaledContext,
+        )
+
+        grid = numpy.linspace(0.0, 1.0, 128)
+        tiny = numpy.nextafter(0.0, 1.0)
+        names = [f"value_{index}" for index in range(16)]
+        steps = tuple(
+            SimpleNamespace(
+                output_name=name,
+                dependencies=("seed",),
+                compiled_expression=SimpleNamespace(expression="seed*1e300"),
+            )
+            for name in names
+        )
+        total = SimpleNamespace(
+            output_name="total",
+            dependencies=tuple(names),
+            compiled_expression=SimpleNamespace(expression="+".join(names)),
+        )
+        plan = SimpleNamespace(
+            value_steps=steps + (total,),
+            derivative_steps=(),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        base = {"seed": ScaledArray(grid + 0.25) * tiny}
+        full = evolution._resolve_scaled_graph_context(
+            ScaledContext(base, cache_base=False), plan, eta_grid=grid
+        )
+        bounded = evolution._BoundedScaledGraphContext(
+            base, plan, grid, cache_bytes=4096
+        )
+        evolution._resolve_scaled_graph_context(
+            bounded,
+            plan,
+            eta_grid=grid,
+            retained_names=set(names) | {"total"},
+        )
+        numpy.testing.assert_array_equal(
+            bounded["total"].as_float(), full["total"].as_float()
+        )
+        numpy.testing.assert_array_equal(
+            bounded[names[0]].as_float(), full[names[0]].as_float()
+        )
+        self.assertLessEqual(bounded.cached_bytes, 4096)
+        self.assertLess(len(bounded), len(full))
+
+    def test_bind_graph_step_recovers_an_evicted_value(self):
+        """An evicted graph value remains available from its declaration."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        grid = numpy.array([0.0, 1.0])
+        step = SimpleNamespace(
+            output_name="doubled",
+            dependencies=("seed",),
+            compiled_expression=SimpleNamespace(expression="2*seed"),
+        )
+        plan = SimpleNamespace(
+            value_steps=(step,),
+            derivative_steps=(),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        bounded = evolution._BoundedScaledGraphContext(
+            {"seed": 2.0}, plan, grid, cache_bytes=64
+        )
+        bounded.bind_graph_step(step, ScaledArray(4.0), derivative=False)
+        self.assertEqual(bounded["doubled"].as_float(), 4.0)
+        bounded.pop("doubled")
+        self.assertIn("doubled", bounded)
+        self.assertEqual(bounded["doubled"].as_float(), 4.0)
+        self.assertLessEqual(
+            bounded.cached_bytes,
+            64,
+            "_BoundedScaledGraphContext exceeded its retained-byte limit",
+        )
+
+    def test_bind_graph_step_accounts_for_large_object_exponents(self):
+        """Large Python integer exponents count toward retained memory."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        grid = numpy.array([0.0, 0.5, 1.0])
+        value = ScaledArray(
+            numpy.full(3, 0.5), numpy.array([-(10**100)] * 3, dtype=object)
+        )
+        step = SimpleNamespace(
+            output_name="result",
+            dependencies=("seed",),
+            compiled_expression=SimpleNamespace(expression="seed"),
+        )
+        plan = SimpleNamespace(
+            value_steps=(step,),
+            derivative_steps=(),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        bounded = evolution._BoundedScaledGraphContext(
+            {"seed": value}, plan, grid, cache_bytes=128
+        )
+        bounded.bind_graph_step(step, value, derivative=False)
+        self.assertEqual(bounded.cached_bytes, 0)
+        numpy.testing.assert_array_equal(
+            bounded["result"].exponent, value.exponent
+        )
+        self.assertEqual(bounded.cached_bytes, 0)
+
+    def test_bounded_scaled_graph_handles_deep_evicted_chain(self):
+        """Recompute a deep declared chain without recursive Python calls."""
+
+        grid = numpy.array([0.0, 1.0])
+        steps = []
+        previous = "seed"
+        for index in range(256):
+            name = f"value_{index}"
+            steps.append(
+                SimpleNamespace(
+                    output_name=name,
+                    dependencies=(previous,),
+                    compiled_expression=SimpleNamespace(
+                        expression=f"{previous}+1"
+                    ),
+                )
+            )
+            previous = name
+        plan = SimpleNamespace(
+            value_steps=tuple(steps),
+            derivative_steps=(),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        context = evolution._BoundedScaledGraphContext(
+            {"seed": 1.0}, plan, grid, cache_bytes=0
+        )
+        evolution._resolve_scaled_graph_context(
+            context, plan, eta_grid=grid, retained_names={previous}
+        )
+        self.assertEqual(context[previous].as_float(), 257.0)
+        self.assertEqual(context.cached_bytes, 0)
+
+    def test_bounded_scaled_graph_recomputes_evicted_derivatives(self):
+        """Rebuild derivative and coordinate values with no row cache."""
+
+        grid = numpy.array([0.0, 0.3, 0.7, 1.0])
+        coordinate = SimpleNamespace(
+            output_name="clock",
+            dependencies=("eta",),
+            compiled_expression=SimpleNamespace(expression="2*eta+1"),
+        )
+        first = SimpleNamespace(
+            output_name="x_clock",
+            variable="x",
+            slot_name="x",
+            wrt="clock",
+            order=1,
+        )
+        second = SimpleNamespace(
+            output_name="x_clock_eta",
+            variable="x_clock",
+            slot_name="x_clock",
+            wrt="eta",
+            order=1,
+        )
+        plan = SimpleNamespace(
+            value_steps=(coordinate,),
+            derivative_steps=(first, second),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        context = evolution._BoundedScaledGraphContext(
+            {"eta": grid, "x": grid * grid}, plan, grid, cache_bytes=0
+        )
+        evolution._resolve_scaled_graph_context(
+            context,
+            plan,
+            eta_grid=grid,
+            retained_names={"x_clock", "x_clock_eta"},
+        )
+        numpy.testing.assert_allclose(
+            context["x_clock"].as_float(), grid, rtol=0.0, atol=1e-14
+        )
+        numpy.testing.assert_allclose(
+            context["x_clock_eta"].as_float(), 1.0, rtol=0.0, atol=1e-14
+        )
+        self.assertEqual(context.cached_bytes, 0)
+
+    def test_native_scaled_context_exposes_outputs_without_eager_copies(self):
+        """Native diagnostics retain tiny values until each output is read."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        grid = numpy.array([0.0, 0.5, 1.0])
+        tiny = numpy.nextafter(0.0, 1.0)
+        step = SimpleNamespace(
+            output_name="amplified",
+            dependencies=("tiny",),
+            compiled_expression=SimpleNamespace(expression="1e300*tiny"),
+        )
+        plan = SimpleNamespace(
+            value_steps=(step,),
+            derivative_steps=(),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        context = evolution._BoundedScaledGraphContext(
+            {"tiny": ScaledArray(grid + 0.25) * tiny, "scalar": 1.0},
+            plan,
+            grid,
+            cache_bytes=0,
+        )
+        evolution._resolve_scaled_graph_context(context, plan, eta_grid=grid)
+        native = evolution._NativeScaledContext(
+            context, ("tiny", "amplified", "scalar", "missing"), grid.shape
+        )
+        self.assertEqual(set(native), {"tiny", "amplified"})
+        self.assertEqual(len(native), 2)
+        self.assertGreater(float(native["amplified"][0]), 0.0)
+        copied = native["amplified"]
+        copied[:] = 0.0
+        self.assertGreater(float(native["amplified"][0]), 0.0)
+        with self.assertRaises(KeyError):
+            native["scalar"]
+        with self.assertRaises(KeyError):
+            native["missing"]
+        self.assertEqual(context.cached_bytes, 0)
+
+    def test_native_scaled_context_inventory_does_not_round_histories(self):
+        """Membership and enumeration need shapes, not physical arrays."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+            ScaledContext,
+        )
+
+        class UnroundedHistory(ScaledArray):
+            def as_float(self):
+                raise AssertionError("native history was rounded")
+
+        context = ScaledContext({"history": UnroundedHistory([0.25, 0.5])})
+        native = evolution._NativeScaledContext(context, ("history",), (2,))
+        self.assertIn("history", native)
+        self.assertEqual(list(native), ["history"])
+
+    def test_native_scaled_context_propagates_dependency_failures(self):
+        """An invalid declared dependency must not disappear during capture."""
+
+        class BrokenContext(dict):
+            def __contains__(self, name):
+                return name == "history"
+
+            def __getitem__(self, name):
+                raise KeyError("missing_dependency")
+
+        native = evolution._NativeScaledContext(
+            BrokenContext(), ("history",), (3,)
+        )
+        with self.assertRaisesRegex(KeyError, "missing_dependency"):
+            list(native)
+        with self.assertRaisesRegex(KeyError, "missing_dependency"):
+            "history" in native
+
+    def test_scaled_graph_complete_step_releases_only_live_outputs(self):
+        """Keep selected sources and derivatives without losing tiny states."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+            ScaledContext,
+        )
+
+        def value(name, expression, dependencies):
+            return SimpleNamespace(
+                output_name=name,
+                dependencies=dependencies,
+                compiled_expression=SimpleNamespace(expression=expression),
+            )
+
+        grid = numpy.array([0.0, 0.5, 1.0])
+        tiny = numpy.nextafter(0.0, 1.0)
+        context = ScaledContext({"x": ScaledArray(grid + 0.25) * tiny})
+        derivative = SimpleNamespace(
+            output_name="twice_eta",
+            variable="twice",
+            slot_name="twice",
+            wrt="eta",
+            order=1,
+        )
+        plan = SimpleNamespace(
+            derivative_steps=(derivative,),
+            value_steps=(
+                value("unused", "gain*3", ("gain",)),
+                value("result", "twice+gain", ("twice", "gain")),
+                value("gain", "1e300*x", ("x",)),
+                value("twice", "gain*2", ("gain",)),
+            ),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        result = evolution._resolve_scaled_graph_context(
+            context,
+            plan,
+            eta_grid=grid,
+            retained_names={"result", "twice_eta"},
+        )
+        numpy.testing.assert_allclose(
+            result["result"].as_float(),
+            3.0 * (grid + 0.25) * (tiny * 1.0e300),
+            rtol=2e-15,
+            atol=0.0,
+        )
+        numpy.testing.assert_allclose(
+            result["twice_eta"].as_float(),
+            2.0 * tiny * 1.0e300,
+            rtol=2e-15,
+            atol=0.0,
+        )
+        self.assertNotIn(
+            "unused", result, "complete_step retained an unused value"
+        )
+        self.assertNotIn("gain", result)
+        self.assertNotIn("twice", result)
+
+    def test_scaled_graph_derivative_dependencies_remain_live(self):
+        """Retain a computed coordinate until its derivative consumes it."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledContext,
+        )
+
+        grid = numpy.array([0.0, 0.5, 1.0])
+        derivative = SimpleNamespace(
+            output_name="x_clock",
+            variable="x",
+            slot_name="x",
+            wrt="clock",
+            order=1,
+        )
+        coordinate = SimpleNamespace(
+            output_name="clock",
+            dependencies=("eta",),
+            compiled_expression=SimpleNamespace(expression="2*eta+1"),
+        )
+        plan = SimpleNamespace(
+            derivative_steps=(derivative,),
+            value_steps=(coordinate,),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        result = evolution._resolve_scaled_graph_context(
+            ScaledContext({"eta": grid, "x": grid * grid}),
+            plan,
+            eta_grid=grid,
+            retained_names={"x_clock"},
+        )
+        numpy.testing.assert_allclose(
+            result["x_clock"].as_float(), grid, rtol=0.0, atol=1e-14
+        )
+        self.assertNotIn(
+            "clock", result, "derivative_dependencies kept a consumed input"
+        )
+
+    def test_scaled_graph_checks_unretained_unresolved_values(self):
+        """Discarded outputs must not hide an invalid declared graph."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledContext,
+        )
+
+        missing = SimpleNamespace(
+            output_name="unused",
+            dependencies=("missing",),
+            compiled_expression=SimpleNamespace(expression="missing*2"),
+        )
+        plan = SimpleNamespace(
+            derivative_steps=(),
+            value_steps=(missing,),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        with self.assertRaisesRegex(ValueError, "unused"):
+            evolution._resolve_scaled_graph_context(
+                ScaledContext({}),
+                plan,
+                eta_grid=numpy.array([0.0, 1.0]),
+                retained_names=set(),
+            )
 
     def test_native_history_interpolation_is_smooth_and_shape_preserving(self):
         """Native states retain signs, tiny scales and smooth derivatives."""
@@ -632,6 +1275,160 @@ class EvolutionModuleTestCase(unittest.TestCase):
             self.assertRaises(ValueError),
         ):
             evolution._interpolate_declared_histories(native, invalid, query)
+
+    def test_mapped_history_interpolation_matches_full_splines(self):
+        """Stream interleaved mapped rows with exact full-spline values."""
+
+        native = numpy.linspace(0.0, 3.0, 73) ** 1.2
+        query = numpy.concatenate(
+            (native, numpy.linspace(native[0], native[-1], 191), native[5:8])
+        )[::-1]
+        with tempfile.TemporaryFile() as stream:
+            rows = numpy.memmap(stream, dtype=float, mode="w+", shape=(73, 6))
+            rows[:, 0] = numpy.sin(4 * native)
+            rows[:, 1] = 1e-310 * numpy.exp(-native)
+            rows[:, 2] = 0
+            rows[:, 3] = numpy.exp(-native)
+            rows[:, 4] = numpy.cos(7 * native)
+            rows[:, 5] = -(native**2)
+            try:
+                contiguous_rows = evolution._select_native_history_rows(
+                    rows, 3, 8, slice(1, 5)
+                )
+                numpy.testing.assert_array_equal(
+                    contiguous_rows, rows[3:8, 1:5]
+                )
+                self.assertTrue(numpy.shares_memory(contiguous_rows, rows))
+                gathered_rows = evolution._select_native_history_rows(
+                    rows, 3, 8, (3, 0, 5, 2)
+                )
+                numpy.testing.assert_array_equal(
+                    gathered_rows, rows[3:8, (3, 0, 5, 2)]
+                )
+                self.assertFalse(numpy.shares_memory(gathered_rows, rows))
+                for columns in ((1, 2, 3, 4), (3, 0, 5, 2)):
+                    histories = {
+                        f"state_{index}": numpy.asarray(rows[:, index])
+                        for index in columns
+                    }
+                    with (
+                        mock.patch.object(
+                            evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 80
+                        ),
+                        numpy.errstate(over="raise", invalid="raise"),
+                    ):
+                        reference = evolution._interpolate_declared_histories(
+                            native, histories, query
+                        )
+                        with mock.patch.object(
+                            evolution,
+                            "_interpolate_native_history_rows",
+                            wraps=evolution._interpolate_native_history_rows,
+                        ) as streamed:
+                            actual = evolution._interpolate_declared_histories(
+                                native,
+                                histories,
+                                query,
+                                native_rows=rows,
+                                native_columns=columns,
+                            )
+                        streamed.assert_called_once()
+                    for index, name in zip(columns, histories):
+                        numpy.testing.assert_array_equal(
+                            actual[name], reference[name]
+                        )
+                        if index != 1:
+                            independent = PchipInterpolator(
+                                native, rows[:, index], extrapolate=False
+                            )(query)
+                            numpy.testing.assert_allclose(
+                                actual[name],
+                                independent,
+                                rtol=2e-13,
+                                atol=1e-14,
+                            )
+                        self.assertEqual(actual[name].strides, (8,))
+            finally:
+                rows._mmap.close()
+
+    def test_mapped_history_interpolation_rejects_invalid_bindings(self):
+        """Mapped columns must name the exact validated native vectors."""
+
+        native = numpy.linspace(0.0, 1.0, 20)
+        with tempfile.TemporaryFile() as stream:
+            rows = numpy.memmap(stream, dtype=float, mode="w+", shape=(20, 3))
+            rows[:] = native[:, None]
+            histories = {"first": rows[:, 0], "second": rows[:, 1]}
+            try:
+                with mock.patch.object(
+                    evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 8
+                ):
+                    for invalid_columns in ((1, 0), (0, 3), (0, True)):
+                        with self.subTest(columns=invalid_columns):
+                            with self.assertRaises(ValueError):
+                                evolution._interpolate_declared_histories(
+                                    native,
+                                    histories,
+                                    [0.5],
+                                    native_rows=rows,
+                                    native_columns=invalid_columns,
+                                )
+                    with self.assertRaises(ValueError):
+                        evolution._interpolate_declared_histories(
+                            native, histories, [0.5], native_rows=rows
+                        )
+                    rows[-1, 1] = numpy.nan
+                    with self.assertRaises(ValueError):
+                        evolution._interpolate_declared_histories(
+                            native,
+                            histories,
+                            [native[0]],
+                            native_rows=rows,
+                            native_columns=(0, 1),
+                        )
+                    # A nonselected derivative slot is outside this mapping.
+                    rows[-1, 1] = native[-1]
+                    rows[-1, 2] = numpy.nan
+                    evolution._interpolate_declared_histories(
+                        native,
+                        histories,
+                        [native[0]],
+                        native_rows=rows,
+                        native_columns=(0, 1),
+                    )
+            finally:
+                rows._mmap.close()
+
+    def test_mapped_history_checks_unqueried_spline_intervals(self):
+        """Overflow in an unqueried interval remains a rejected history."""
+
+        native = numpy.concatenate(([0.0, 1e-320], numpy.arange(1.0, 21.0)))
+        with tempfile.TemporaryFile() as stream:
+            rows = numpy.memmap(stream, dtype=float, mode="w+", shape=(22, 2))
+            rows[:] = 1.0
+            rows[0] = 0.0
+            histories = {"first": rows[:, 0], "second": rows[:, 1]}
+            try:
+                with (
+                    mock.patch.object(
+                        evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 8
+                    ),
+                    numpy.errstate(over="ignore", invalid="ignore"),
+                ):
+                    with self.assertRaises(ValueError):
+                        evolution._interpolate_declared_histories(
+                            native, histories, [native[-1]]
+                        )
+                    with self.assertRaises(ValueError):
+                        evolution._interpolate_declared_histories(
+                            native,
+                            histories,
+                            [native[-1]],
+                            native_rows=rows,
+                            native_columns=(0, 1),
+                        )
+            finally:
+                rows._mmap.close()
 
     def test_inactive_split_resolves_driven_collision_equilibrium(self):
         """Stable exact damping alone misses the analytic forced solution."""

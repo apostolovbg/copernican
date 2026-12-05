@@ -2,7 +2,7 @@
 **Doc ID:** README
 **Doc Type:** repo-readme
 **Project Version:** 12.0.26
-**Last Updated:** 2026-11-18
+**Last Updated:** 2026-12-05
 **DevCovenant Version:** 1.0.1b6
 
 <!-- DEVCOV:BEGIN -->
@@ -221,7 +221,19 @@ velocity and shear moments retain their gravitational effect. Compatible
 small batches keep their computed histories rather than repeating every mode
 through a different scalar solver. Focused early-time regressions compare
 independently refined RK and BDF histories before late evolution or spectrum
-projection.
+projection. Singleton groups with scalar-valued equation contexts use the
+compiled scalar RHS directly; vector-valued contexts retain the generated row
+executor.
+Extreme subnormal moments can still underflow in continuous BDF evolution.
+The normalized arithmetic and history-retention path is under development
+and is not yet enabled for production solves or scientific acceptance.
+Bounded generated-hierarchy source, constraint and end-boundary checks now
+exercise this path. Normalized convergence preserves tiny differences one
+history at a time and reuses shared grid sampling. Source resolution releases
+intermediate graph values after their last declared consumer. Its computed
+graph cache is limited to 16 MiB and recomputes evicted values; native
+diagnostic histories are converted when requested. Normalized BDF versions
+have separate cache identities; full-window memory use remains open.
 
 Declared CMB validation records the resolved numerical envelope in each run
 manifest. The named final tier requires bounded background, transfer,
@@ -356,27 +368,78 @@ bindings remain separate from frozen requirements and historical full-case
 hashes. The portable `ccmbs_comparable_camb.json.gz` fixture preserves all
 twelve canonical reference arrays and the approved Planck density update;
 no acceptance window or tolerance changes with that update.
-The explicit `--completion-point CASE_ID` option retains named ordinary
-attempts and completed numerical arrays, including failed or interrupted
-attempts. A completed production solve and quantitative parity remain
+The explicit `--completion-point CASE_ID` option retains a report for each
+ordinary attempt and its actual spectra when available. It removes failed or
+interrupted attempts' observation files and records their absence; a later
+attempt also cleans abandoned files after checking that the producer has
+stopped. A completed production solve and quantitative parity remain
 separate from numerical and scientific acceptance; the full physical-domain,
 independent-axis and consumer evidence is still required. `PLAN.md` records
 the unresolved low-ell high-k-tail defect.
-Completion-point attempts retain completed background tables, source and
-selected native histories, and projection chunks under the evidence root.
-A later attempt checks the physical and numerical identities and payloads
-before reusing them. Background and other refinement comparisons are
-recomputed from their independently retained raw products; an earlier
-certificate is not substituted for the current assessment. Retained
-products support interruption and resume without establishing acceptance.
-For source refinement probes, the runtime persists each completed mode as
-soon as it is available, so interruption does not discard earlier modes.
-Ordinary validation pilots retain each completed mode's native history and
-sources before the rest of their batch finishes. Ordinary primary sources
-and independently refined source probes also retain completed modes early.
-Identity-bound batched RK4 and scalar split trajectories checkpoint completed
-time intervals as incremental chunks, allowing matching work to resume
-mid-mode. Continuous BDF checkpoints preserve the pinned SciPy solver's
+Completion-point observations have a combined default limit of 1024 MiB of
+uncompressed array data, configurable with `--observation-limit-mib`.
+Exceeding it records an omitted product and leaves the associated evidence
+incomplete. Compact native refinement observations contain the three grids,
+source histories and comparison controls; `read_compact_native_refinement`
+can recompute source comparisons but cannot verify omitted native states.
+`--retain-native-histories` includes full state histories within that limit;
+`--retain-failed-diagnostics` explicitly keeps bounded observations from an
+unsuccessful attempt. `--retain-work-cache` keeps one identity-bound restart
+checkpoint, and other work is recomputed. Without it interruption loses the
+current work. The observation limit excludes checkpoint files, temporary
+writer copies and solver mappings, which can still require substantial disk
+space. Neither option changes the scientific acceptance criteria.
+Background and other refinement comparisons are recomputed from
+their independently retained raw products; an earlier certificate is not
+substituted for the current assessment.
+Dense history convergence retains per-state scales while releasing earlier
+sampled vectors; every comparison node, midpoint, anchor and tolerance is
+unchanged. Anchor checks interpolate from the two neighboring native nodes,
+avoiding repeated full reads of strided histories.
+Complete mapped native-state rows use bounded finite checks after their
+column views are verified; other history layouts keep field-wise validation.
+Sorted, complete mapped rows also stream through bounded column tiles when
+durable histories are hashed and compressed; other layouts use the general
+serializer. The mapped writer syncs and atomically publishes its temporary
+archive without creating a second complete copy. Both retain the same
+artifact and provenance checks.
+Within one request, a live verified mirror may reuse identical mapped-history
+bytes for another key under the same identity and producer. Independent
+manifests and archive links preserve each key; filesystems without link support
+write the second archive normally. The sharing cache holds mirrors weakly.
+For an existing mirrored native history, `DurableHistories` verifies the
+archive and compares bounded tiles without materializing every saved array.
+Ambiguous byte differences fall back to the existing numeric equality check.
+Eligible oversized durable RK histories keep a temporary blocked mirror;
+the store checks it bit for bit against the original before streaming.
+Interpolation and checkpoints continue to use the original mapped history.
+For eligible singleton histories, the runtime publishes the mapped history
+before releasing the mirror and creating the independent callback-owned copy.
+Interrupted publication still retains the completed owned history.
+Repeated native-refinement observations share verified array archives when
+their content and physical and numerical identities match. Each attempt
+retains its own manifest and provenance; reuse verifies all archive arrays.
+With persistent work caching enabled, source refinement probes retain each
+completed mode as soon as it is available. Ordinary validation pilots retain
+each completed mode's native history and sources before the rest of their
+batch finishes. Ordinary primary sources and independently refined source
+probes also retain completed modes early. Identity-bound batched RK4 and
+scalar split trajectories checkpoint completed time intervals as incremental
+chunks, allowing matching work to resume mid-mode. The narrowly reviewed
+`scale_retention_migration.py` chains a
+specific WCDM checkpoint across the history sample storage change. It checks
+the frozen inputs, source transition, producer records and both provenance
+links before reuse; receipt-bound source refreshes authorize only producer
+records with the verified source delta and unchanged frozen inputs. The
+reviewed archive and ownership transition also requires its exact source
+snapshots and bounded writer and callback validation records. A sharing
+transition additionally binds the prior storage receipt, previous writer and
+full-scale, execution and migration controls. The bounded comparison
+transition also binds the prior sharing receipt, verified checkpoint appends
+and real-history benchmark. Original archives remain
+required. Shared-native archive keys remain bound to their
+physical and numerical identities. Continuous BDF
+checkpoints preserve the pinned SciPy solver's
 adaptive state, sampled history and reusable factorization, which is verified
 exactly when restored. Sampled output alone is never used to restart BDF.
 Background tables are reusable across k-only refinements; their identity
@@ -584,11 +647,25 @@ single theoretical node count as convergence. The accepted finer background
 becomes the production background. Each attempt measures endpoints, opacity,
 visibility normalization, electron fraction, sound speed, drag quantities,
 and massive-neutrino density and pressure when active. The background owner
-`runtime/background.py` integrates baryon drag as opacity divided by
+`runtime/background.py` integrates conformal time in log scale factor and
+uses its inverse for both the scale factor and expansion rate. The mapping
+keeps the conformal derivative and Hubble rate consistent at solver stages
+and is reconstructed when a durable background is restored. Scalar stages
+share momentum-grid moments between the background and hierarchy only when
+all declared parameters and physical inputs match exactly. Stage context
+caches retain at most 512 recent coordinates per cache and recompute evicted
+values. It integrates baryon drag as opacity divided by
 `R = 3 rho_b / (4 rho_gamma)` through the complete remaining recombination
 tail. The independently evolved late reionization component is excluded
 from that ruler. The drag integral continues beyond the visibility peak;
 the recombination and drag epochs retain distinct sound horizons.
+
+Background closure computes the exact q density, present-density and
+rest-density moments it consumes, then skips hierarchy-only velocity,
+pressure, momentum, shear and per-bin context materialization for those
+requests. Perturbation evolution continues to build the full hierarchy
+context.
+
 Declared reionization rates evaluate `z = 1/a - 1` at their actual endpoint
 and midpoint stages, so equivalent scale-factor and redshift laws agree.
 
@@ -673,6 +750,12 @@ files are released on success or failure. It retains no convergence
 certificates. Sampling node counts are separate from each mode's physical,
 graph, grid and numerical identity. Direct runtime ownership tests are
 included in ordinary unittest discovery.
+For two oversized views of the same complete mapped native row, the store
+verifies the existing spill and every typed array in bounded tiles before
+linking one archive to both request keys. Different data or unavailable hard
+links use a fresh spill. Each key checks the archive digest on read; shared
+corruption invalidates both. `shared_spills` and `shared_spill_bytes` report
+the number and cumulative logical size of avoided duplicate writes.
 
 The parameter-scoped `resolution_hint` cache stores starting numerical controls
 for matching physical points and Fourier support. It excludes observation
@@ -704,8 +787,21 @@ Evolution retains its full independently planned native history. Large saved
 batch trajectories use temporary file-backed arrays; live RK working arrays
 determine mode chunking. Resident ndarray cells and mapped history cells are
 reported separately; the operating system can also cache mapped pages.
-`runtime/evolution.py` interpolates native histories in bounded state blocks,
-preserving each shape-preserving spline while limiting temporary memory.
+For eligible oversized durable histories, a blocked companion uses staging
+memory and additional temporary disk space. Its staging capacity and mapped
+cells are reported separately and released after the mode group is consumed.
+`runtime/evolution.py` reads interleaved mapped histories in bounded,
+overlapping time windows. It uses each state's full-history scale and the
+same shape-preserving spline; other histories use bounded state blocks.
+Diagnostic snapshots expose state columns as views. An oversized singleton
+without durable retention or callbacks transfers its existing temporary
+mapping to the independent sink after stage diagnostics, avoiding another
+full in-memory row copy. The mapping remains until its last returned view is
+gone.
+Other batches, durable paths and callbacks retain their copied rows. The
+`evolution_mapped_history_transfers` counter records completed transfers.
+Oversized request histories go directly to durable storage or checked spill
+files without an intermediate resident copy.
 Reordering an observation request preserves compatible physical histories.
 Changed physical parameters, equations, distributions or effective controls
 require fresh work. `runtime/equation_kernel.py` groups validated equations by
@@ -713,12 +809,15 @@ their arithmetic structure, preserving operand bindings and operation order.
 Scalar execution remains an independent comparison. A single pending compatible
 mode keeps that executor after cache reuse; new independent transfer nodes use
 chunked batches with separately recorded reference work. Singleton batches
-reuse the equation-name order and direct state bindings; operand shapes are
-still checked at every stage, with built-in float values recognized as
-scalars directly. Split collision
+reuse the equation-name order and direct state bindings. Scalar-only groups
+skip repeated operand-shape scans; momentum or other vector-valued contexts
+retain the generated row executor and per-stage shape checks. Split collision
 schedules resolve the spectral scale of the actual declared interaction
 operator, including its coefficients, rather than assuming every interaction is
-Thomson opacity. Stiff declared blocks without a fast manifold use error-
+Thomson opacity. Rank-deficient fast collision projections separate forcing
+along the right-null slow modes while preserving left-null invariants. A
+rank-deficient collision matrix with defective zero modes is rejected. Stiff
+declared blocks without a fast manifold use error-
 controlled local implicit integration of their full equations; interval
 boundaries and conservation checks remain active. A fixed RK substep ceiling
 cannot reject an otherwise resolvable block.
@@ -975,6 +1074,9 @@ units. Worker processes emit a heartbeat every 30 seconds and enforce the
 configurable `cmb_evaluation_timeout_seconds` watchdog (default 300 seconds),
 returning typed incomplete execution evidence instead of blocking an ensemble
 step or converting a timeout into a rejected posterior proposal.
+CCMBS batched Runge-Kutta heartbeats identify the group's k values for up to
+eight modes, otherwise its k range, and include eta-grid bounds and interval
+count.
 Primordial-only parameter rebounds reuse bounded transfer products and rerun
 only primordial power integration; changed cosmological parameters retain
 separate transfer identities, and adaptive refinement keeps its full path.

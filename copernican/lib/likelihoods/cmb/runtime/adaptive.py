@@ -8,6 +8,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy
 
 from ..errors import ConvergenceError
+from .scaled_arithmetic import NormalizedHistories, ScaledArray
 
 
 @dataclass(frozen=True, slots=True)
@@ -1333,6 +1334,267 @@ def estimate_convergence(
     )
 
 
+def _scaled_magnitude_greater(left: Any, right: Any) -> Any:
+    """Compare magnitudes without flushing a retained lower exponent."""
+
+    left = ScaledArray.from_value(left)
+    right = ScaledArray.from_value(right)
+    left_mantissa, right_mantissa, left_exponent, right_exponent = (
+        numpy.broadcast_arrays(
+            numpy.abs(left.mantissa),
+            numpy.abs(right.mantissa),
+            left.exponent,
+            right.exponent,
+        )
+    )
+    return (left_mantissa != 0.0) & (
+        (right_mantissa == 0.0)
+        | (left_exponent > right_exponent)
+        | (
+            (left_exponent == right_exponent)
+            & (left_mantissa > right_mantissa)
+        )
+    )
+
+
+def _scaled_magnitude_maximum(left: Any, right: Any) -> ScaledArray:
+    """Select larger magnitudes without materializing physical floats."""
+
+    left = ScaledArray.from_value(left)
+    right = ScaledArray.from_value(right)
+    take_right = _scaled_magnitude_greater(right, left)
+    return ScaledArray(
+        numpy.abs(numpy.where(take_right, right.mantissa, left.mantissa)),
+        numpy.where(take_right, right.exponent, left.exponent),
+    )
+
+
+def _scaled_magnitude_peak(values: ScaledArray) -> tuple[ScaledArray, int]:
+    """Select the first largest sample from one finite scaled history."""
+
+    mantissas = numpy.abs(numpy.asarray(values.mantissa)).reshape(-1)
+    exponents = numpy.broadcast_to(
+        values.exponent, numpy.shape(values.mantissa)
+    ).reshape(-1)
+    if not numpy.all(numpy.isfinite(mantissas)):
+        raise ValueError("History comparison produced non-finite values")
+    active = mantissas != 0.0
+    if not numpy.any(active):
+        return ScaledArray(0.0), 0
+    maximum_exponent = numpy.max(exponents[active])
+    candidates = numpy.flatnonzero(active & (exponents == maximum_exponent))
+    index = int(candidates[numpy.argmax(mantissas[candidates])])
+    return ScaledArray(mantissas[index], exponents[index]), index
+
+
+def _interpolate_scaled_history(
+    grid: numpy.ndarray,
+    histories: Mapping[str, Any],
+    name: str,
+    geometry: tuple[numpy.ndarray, ScaledArray, numpy.ndarray, numpy.ndarray],
+) -> ScaledArray:
+    """Interpolate one column while retaining subnormal physical values."""
+
+    if isinstance(histories, NormalizedHistories):
+        values = histories.normalized[name]
+        scale = histories.scales[histories._indices[name]]
+    else:
+        values = numpy.asarray(histories[name], dtype=float)
+        scale = 1.0
+    if values.shape != grid.shape:
+        raise ValueError(f"History '{name}' does not match its eta grid")
+    if not numpy.all(numpy.isfinite(values)):
+        raise ValueError(f"History '{name}' contains non-finite values")
+    indices, fraction, at_left, at_right = geometry
+    samples = ScaledArray(values) * scale
+    left = samples[indices]
+    right = samples[indices + 1]
+    interpolated = left + (right - left) * fraction
+    # Preserve exact samples at native nodes, including the final endpoint.
+    return ScaledArray(
+        numpy.where(
+            at_left,
+            left.mantissa,
+            numpy.where(at_right, right.mantissa, interpolated.mantissa),
+        ),
+        numpy.where(
+            at_left,
+            left.exponent,
+            numpy.where(at_right, right.exponent, interpolated.exponent),
+        ),
+    )
+
+
+def _scaled_history_ratio(
+    difference: ScaledArray, denominator: ScaledArray
+) -> ScaledArray:
+    """Divide finite magnitudes, defining a zero-over-zero residual as zero."""
+
+    zero = numpy.asarray(denominator.mantissa) == 0.0
+    if not numpy.any(zero):
+        return difference / denominator
+    safe = ScaledArray(
+        numpy.where(zero, 0.5, denominator.mantissa),
+        numpy.where(zero, 1, denominator.exponent),
+    )
+    ratio = difference / safe
+    return ScaledArray(
+        numpy.where(zero, 0.0, ratio.mantissa),
+        numpy.where(zero, 0, ratio.exponent),
+    )
+
+
+def _estimate_scaled_history_convergence(
+    coarse_grid: numpy.ndarray,
+    coarse_histories: Mapping[str, Any],
+    fine_grid: numpy.ndarray,
+    fine_histories: Mapping[str, Any],
+    sample_eta: numpy.ndarray,
+    anchor_coordinates: Mapping[str, float],
+    *,
+    relative_tolerance: float,
+    absolute_tolerance: float,
+    relative_scale: str,
+) -> HistoryConvergence:
+    """Compare normalized states one column at a time on the same surface."""
+
+    if (
+        not numpy.isfinite(float(absolute_tolerance))
+        or float(absolute_tolerance) < 0.0
+        or not numpy.isfinite(float(relative_tolerance))
+        or float(relative_tolerance) < 0.0
+    ):
+        raise ValueError("History tolerances must be finite and nonnegative")
+    absolute_limit = ScaledArray(float(absolute_tolerance))
+    maximum_absolute = ScaledArray(0.0)
+    maximum_relative = ScaledArray(0.0)
+    maximum_local = ScaledArray(0.0)
+    anchor_absolute = {
+        str(name): ScaledArray(0.0) for name in anchor_coordinates
+    }
+    anchor_relative = {
+        str(name): ScaledArray(0.0) for name in anchor_coordinates
+    }
+    anchor_indices = {
+        str(name): int(numpy.searchsorted(sample_eta, coordinate))
+        for name, coordinate in anchor_coordinates.items()
+    }
+    worst_history = ""
+    worst_eta = float(sample_eta[0])
+    worst_absolute = ScaledArray(0.0)
+    worst_scale = ScaledArray(0.0)
+    geometry = []
+    for grid in (coarse_grid, fine_grid):
+        indices = numpy.clip(
+            numpy.searchsorted(grid, sample_eta, side="right") - 1,
+            0,
+            grid.size - 2,
+        )
+        geometry.append(
+            (
+                indices,
+                ScaledArray(
+                    (sample_eta - grid[indices])
+                    / (grid[indices + 1] - grid[indices])
+                ),
+                sample_eta == grid[indices],
+                sample_eta == grid[indices + 1],
+            )
+        )
+    for name in coarse_histories:
+        coarse = _interpolate_scaled_history(
+            coarse_grid, coarse_histories, name, geometry[0]
+        )
+        fine = _interpolate_scaled_history(
+            fine_grid, fine_histories, name, geometry[1]
+        )
+        coarse_peak, _ = _scaled_magnitude_peak(coarse)
+        fine_peak, _ = _scaled_magnitude_peak(fine)
+        scale = _scaled_magnitude_maximum(
+            _scaled_magnitude_maximum(coarse_peak, fine_peak), absolute_limit
+        )
+        difference = abs(fine - coarse)
+        absolute_peak, _ = _scaled_magnitude_peak(difference)
+        maximum_absolute = _scaled_magnitude_maximum(
+            maximum_absolute, absolute_peak
+        )
+        local_floor = _scaled_magnitude_maximum(scale * 1.0e-8, absolute_limit)
+        local_scale = _scaled_magnitude_maximum(
+            _scaled_magnitude_maximum(coarse, fine), local_floor
+        )
+        local_normalized = _scaled_history_ratio(difference, local_scale)
+        local_peak, _ = _scaled_magnitude_peak(local_normalized)
+        maximum_local = _scaled_magnitude_maximum(maximum_local, local_peak)
+        denominator = (
+            scale if relative_scale == "history_amplitude" else local_scale
+        )
+        normalized = _scaled_history_ratio(difference, denominator)
+        exceeds = _scaled_magnitude_greater(difference, absolute_limit)
+        normalized = ScaledArray(
+            numpy.where(exceeds, normalized.mantissa, 0.0),
+            numpy.where(exceeds, normalized.exponent, 0),
+        )
+        relative_peak, peak_index = _scaled_magnitude_peak(normalized)
+        if bool(_scaled_magnitude_greater(relative_peak, maximum_relative)):
+            maximum_relative = relative_peak
+            worst_history = str(name)
+            worst_eta = float(sample_eta[peak_index])
+            worst_absolute = difference[peak_index]
+            worst_scale = (
+                scale
+                if relative_scale == "history_amplitude"
+                else local_scale[peak_index]
+            )
+        for key, index in anchor_indices.items():
+            coarse_anchor = coarse[index]
+            fine_anchor = fine[index]
+            anchor_difference = abs(fine_anchor - coarse_anchor)
+            anchor_absolute[key] = _scaled_magnitude_maximum(
+                anchor_absolute[key], anchor_difference
+            )
+            if not bool(
+                _scaled_magnitude_greater(anchor_difference, absolute_limit)
+            ):
+                continue
+            anchor_scale = (
+                scale
+                if relative_scale == "history_amplitude"
+                else _scaled_magnitude_maximum(
+                    _scaled_magnitude_maximum(coarse_anchor, fine_anchor),
+                    local_floor,
+                )
+            )
+            anchor_relative[key] = _scaled_magnitude_maximum(
+                anchor_relative[key],
+                _scaled_history_ratio(anchor_difference, anchor_scale),
+            )
+    absolute_exceeded = bool(
+        _scaled_magnitude_greater(maximum_absolute, absolute_limit)
+    )
+    relative_exceeded = bool(
+        _scaled_magnitude_greater(maximum_relative, relative_tolerance)
+    )
+    return HistoryConvergence(
+        absolute_error=float(maximum_absolute.as_float()),
+        relative_error=float(maximum_relative.as_float()),
+        anchor_absolute_errors={
+            name: float(value.as_float())
+            for name, value in anchor_absolute.items()
+        },
+        anchor_relative_errors={
+            name: float(value.as_float())
+            for name, value in anchor_relative.items()
+        },
+        sample_count=int(sample_eta.size),
+        converged=not (absolute_exceeded and relative_exceeded),
+        local_relative_error=float(maximum_local.as_float()),
+        worst_history=worst_history,
+        worst_eta=worst_eta,
+        worst_absolute_error=float(worst_absolute.as_float()),
+        worst_normalization_scale=float(worst_scale.as_float()),
+    )
+
+
 def estimate_history_convergence(
     coarse_eta: numpy.ndarray,
     coarse_histories: Mapping[str, numpy.ndarray],
@@ -1355,6 +1617,9 @@ def estimate_history_convergence(
     ``history_amplitude`` scales each state by its own amplitude, retaining
     tiny states independently and avoiding division by a zero crossing. The
     pointwise local error remains available as a diagnostic in either mode.
+    Normalized inputs are compared one history at a time with retained binary
+    exponents. Reported floating-point magnitudes can round to zero even when
+    the retained-exponent convergence decision detects a nonzero difference.
     """
 
     if relative_scale not in {"local", "history_amplitude"}:
@@ -1400,6 +1665,20 @@ def estimate_history_convergence(
                 f"History feature '{anchor_name}' lies outside the common "
                 "eta domain"
             )
+    # Scalar interpolation needs only its two neighboring nodes. Restricting
+    # those views avoids copying a whole strided native history per anchor.
+    anchor_slices = {}
+    for anchor_name, coordinate in anchor_coordinates.items():
+        slices = []
+        for grid in (coarse_grid, fine_grid):
+            right = min(
+                max(
+                    int(numpy.searchsorted(grid, coordinate, side="right")), 1
+                ),
+                grid.size - 1,
+            )
+            slices.append(slice(right - 1, right + 1))
+        anchor_slices[anchor_name] = tuple(slices)
     common_nodes = numpy.unique(
         numpy.concatenate(
             (
@@ -1418,6 +1697,20 @@ def estimate_history_convergence(
     sample_eta = numpy.unique(
         numpy.concatenate((common_nodes, midpoint_nodes))
     )
+    if isinstance(coarse_histories, NormalizedHistories) or isinstance(
+        fine_histories, NormalizedHistories
+    ):
+        return _estimate_scaled_history_convergence(
+            coarse_grid,
+            coarse_histories,
+            fine_grid,
+            fine_histories,
+            sample_eta,
+            anchor_coordinates,
+            relative_tolerance=float(relative_tolerance),
+            absolute_tolerance=float(absolute_tolerance),
+            relative_scale=relative_scale,
+        )
     absolute_errors: dict[str, float] = {}
     relative_errors: dict[str, float] = {}
     maximum_absolute = 0.0
@@ -1427,7 +1720,7 @@ def estimate_history_convergence(
     worst_eta = float(sample_eta[0])
     worst_absolute_error = 0.0
     worst_normalization_scale = 0.0
-    history_samples: dict[str, tuple[numpy.ndarray, numpy.ndarray, float]] = {}
+    history_scales: dict[str, float] = {}
     for name in coarse_histories:
         coarse_values = numpy.asarray(coarse_histories[name], dtype=float)
         fine_values = numpy.asarray(fine_histories[name], dtype=float)
@@ -1486,22 +1779,31 @@ def estimate_history_convergence(
                     local_floor,
                 )
             )
-        history_samples[str(name)] = (coarse_sample, fine_sample, scale)
+        history_scales[str(name)] = scale
     for anchor_name, coordinate in anchor_coordinates.items():
         anchor_absolute = 0.0
         anchor_relative = 0.0
+        coarse_slice, fine_slice = anchor_slices[anchor_name]
         for name in coarse_histories:
             coarse_values = numpy.asarray(coarse_histories[name], dtype=float)
             fine_values = numpy.asarray(fine_histories[name], dtype=float)
             coarse_value = float(
-                numpy.interp(coordinate, coarse_grid, coarse_values)
+                numpy.interp(
+                    coordinate,
+                    coarse_grid[coarse_slice],
+                    coarse_values[coarse_slice],
+                )
             )
             fine_value = float(
-                numpy.interp(coordinate, fine_grid, fine_values)
+                numpy.interp(
+                    coordinate,
+                    fine_grid[fine_slice],
+                    fine_values[fine_slice],
+                )
             )
             difference = abs(fine_value - coarse_value)
             anchor_absolute = max(anchor_absolute, difference)
-            history_scale = history_samples[str(name)][2]
+            history_scale = history_scales[str(name)]
             denominator = (
                 history_scale
                 if relative_scale == "history_amplitude"

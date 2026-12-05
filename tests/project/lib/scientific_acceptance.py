@@ -17,6 +17,8 @@ import subprocess  # nosec B404 - reviewed read-only Git provenance queries.
 import sys
 import time
 import unittest
+from collections.abc import Mapping
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ from typing import Any
 import numpy
 
 from copernican.lib.likelihoods.cmb import diagnostics, evidence_assets
+from copernican.lib.likelihoods.cmb.contracts import _jsonable
 from copernican.lib.likelihoods.cmb.diagnostics import (
     discover_cmb_model_records,
     read_cmb_parity_matrix_report,
@@ -1491,10 +1494,369 @@ def _match_projection_quadratures(root, projection, candidates):
     return matches
 
 
+def _native_product_tree(value):
+    """Describe the exact typed content of a native refinement product."""
+
+    if isinstance(value, numpy.ndarray):
+        array = numpy.asarray(value)
+        if array.dtype.kind not in "biufc":
+            raise ValueError("retained numerical arrays must be finite")
+        return {
+            "kind": "array",
+            "dtype": array.dtype.str,
+            "shape": list(array.shape),
+            "sha256": _native_array_sha256(array),
+        }
+    if isinstance(value, Mapping):
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("numerical product mapping keys must be strings")
+        return {
+            "kind": "mapping",
+            "items": {
+                key: _native_product_tree(item) for key, item in value.items()
+            },
+        }
+    if isinstance(value, (tuple, list)):
+        return {
+            "kind": "sequence",
+            "items": [_native_product_tree(item) for item in value],
+        }
+    return {"kind": "scalar", "value": _jsonable(value)}
+
+
+def _native_array_sha256(array):
+    """Validate and hash array bytes in bounded C-order chunks."""
+
+    digest = hashlib.sha256()
+    chunks = numpy.nditer(
+        array,
+        flags=("external_loop", "buffered", "zerosize_ok"),
+        op_flags=("readonly",),
+        order="C",
+        buffersize=1_048_576,
+    )
+    for chunk in chunks:
+        if not numpy.all(numpy.isfinite(chunk)):
+            raise ValueError("retained numerical arrays must be finite")
+        digest.update(memoryview(numpy.ascontiguousarray(chunk)).cast("B"))
+    return digest.hexdigest()
+
+
+def _native_manifest_tree(manifest):
+    """Recover the content identity from an already verified manifest."""
+
+    def visit(node):
+        kind = node["kind"]
+        if kind == "array":
+            return {"kind": kind, **manifest["arrays"][node["key"]]}
+        if kind == "mapping":
+            return {
+                "kind": kind,
+                "items": {
+                    key: visit(item) for key, item in node["items"].items()
+                },
+            }
+        if kind == "sequence":
+            return {"kind": kind, "items": list(map(visit, node["items"]))}
+        if kind == "scalar":
+            return {"kind": kind, "value": node["value"]}
+        raise ValueError("numerical product node has an invalid kind")
+
+    return visit(manifest["products"])
+
+
+def _native_product_key(identity, tree):
+    """Bind reusable content to the physical and numerical dependencies."""
+
+    payload = {
+        "schema_version": 1,
+        "kind": "native_refinement",
+        "physical": identity["physical"],
+        "numerical": identity["numerical"],
+        "product": tree,
+    }
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _retain_native_product(root, relative_stem, identity, products):
+    """Keep a per-attempt manifest while reusing verified native content."""
+
+    key = _native_product_key(identity, _native_product_tree(products))
+    shared_stem = f"shared-native-products/{key}"
+    shared_path = evidence_assets.contained_path(root, shared_stem + ".json")
+    if shared_path.exists():
+        shared = {
+            "path": shared_stem + ".json",
+            "sha256": evidence_assets._file_sha256(shared_path),
+        }
+    else:
+        shared = evidence_assets.write_array_products(
+            root, shared_stem, products
+        )
+    evidence_assets.read_array_products(root, shared)
+    manifest = evidence_assets.read_json_artifact(root, shared)
+    if _native_product_key(identity, _native_manifest_tree(manifest)) != key:
+        raise ValueError("shared native product content identity differs")
+    return evidence_assets.write_json_artifact(
+        root, relative_stem + ".json", manifest
+    )
+
+
+def _validate_compact_native_refinement(products):
+    """Reject incomplete source evidence without claiming state acceptance."""
+
+    if not isinstance(products, Mapping) or products.get("retention") != (
+        "source_histories_only"
+    ):
+        raise ValueError("Compact native-refinement evidence is missing")
+    if products.get("native_state_histories_retained") is not False:
+        raise ValueError("Compact native-state availability is invalid")
+    names = products.get("state_names")
+    if (
+        not isinstance(names, (list, tuple))
+        or not names
+        or any(not isinstance(name, str) or not name for name in names)
+        or len(set(names)) != len(names)
+    ):
+        raise ValueError("Compact native state inventory is invalid")
+    comparison = products.get("comparison")
+    if (
+        not isinstance(comparison, Mapping)
+        or comparison.get("relative_scale") != "history_amplitude"
+    ):
+        raise ValueError("Native source-comparison controls are missing")
+    relative = float(comparison["relative_tolerance"])
+    absolute = float(comparison["absolute_tolerance"])
+    if (
+        not numpy.isfinite(relative)
+        or relative <= 0
+        or not numpy.isfinite(absolute)
+        or absolute < 0
+        or not isinstance(comparison.get("feature_eta"), Mapping)
+    ):
+        raise ValueError("Native source-comparison controls are invalid")
+    wave = float(products["k"])
+    if not numpy.isfinite(wave) or wave <= 0:
+        raise ValueError("Native-refinement wave number is invalid")
+    source_names = None
+    grids = []
+    for label in ("coarse", "intermediate", "base"):
+        tier = products.get(label)
+        if not isinstance(tier, Mapping) or set(tier) != {
+            "evolution_eta",
+            "source_eta",
+            "source_arrays",
+        }:
+            raise ValueError("Compact native-refinement tier is invalid")
+        evolution_eta = numpy.asarray(tier["evolution_eta"], dtype=float)
+        source_eta = numpy.asarray(tier["source_eta"], dtype=float)
+        for grid in (evolution_eta, source_eta):
+            if (
+                grid.ndim != 1
+                or grid.size < 2
+                or not numpy.all(numpy.isfinite(grid))
+                or numpy.any(numpy.diff(grid) <= 0)
+            ):
+                raise ValueError("Compact native-refinement grid is invalid")
+        sources = tier["source_arrays"]
+        if (
+            not isinstance(sources, Mapping)
+            or not sources
+            or any(
+                not isinstance(name, str)
+                or numpy.asarray(values).shape != source_eta.shape
+                for name, values in sources.items()
+            )
+        ):
+            raise ValueError("Compact source histories differ from their grid")
+        if source_names is not None and set(sources) != source_names:
+            raise ValueError("Compact source histories have different names")
+        source_names = set(sources)
+        grids.append(evolution_eta)
+    if any(
+        numpy.array_equal(left, right) for left, right in zip(grids, grids[1:])
+    ):
+        raise ValueError("Compact native-refinement grids are not distinct")
+
+
+def _compact_native_refinement(products):
+    """Retain real source comparisons and grids without full state traces."""
+
+    if not isinstance(products, Mapping):
+        raise ValueError("Native-refinement product must be a mapping")
+    state_names = None
+    result = {
+        "k": products["k"],
+        "retention": "source_histories_only",
+        "native_state_histories_retained": False,
+        "comparison": dict(products["comparison"]),
+    }
+    for label in ("coarse", "intermediate", "base"):
+        tier = products[label]
+        histories = tier["evolution_histories"]
+        if not isinstance(histories, Mapping) or not histories:
+            raise ValueError("Native state histories are missing")
+        names = tuple(sorted(histories))
+        if state_names is not None and names != state_names:
+            raise ValueError("Native state histories have different names")
+        state_names = names
+        eta = numpy.asarray(tier["evolution_eta"])
+        if any(
+            numpy.asarray(values).shape != eta.shape
+            for values in histories.values()
+        ):
+            raise ValueError("Native state histories differ from their grid")
+        result[label] = {
+            "evolution_eta": tier["evolution_eta"],
+            "source_eta": tier["source_eta"],
+            "source_arrays": tier["source_arrays"],
+        }
+    result["state_names"] = state_names
+    _validate_compact_native_refinement(result)
+    return result
+
+
+def read_compact_native_refinement(root, entry):
+    """Recompute retained source comparisons after producer exit."""
+
+    from copernican.lib.likelihoods.cmb.runtime.adaptive import (
+        estimate_history_convergence,
+    )
+
+    products = evidence_assets.read_array_products(
+        root, entry, materialize=True
+    )
+    _validate_compact_native_refinement(products)
+    controls = products["comparison"]
+    comparisons = {}
+    for lower, higher in (
+        ("coarse", "intermediate"),
+        ("intermediate", "base"),
+    ):
+        first, second = products[lower], products[higher]
+        comparisons[f"{lower}_to_{higher}"] = asdict(
+            estimate_history_convergence(
+                first["source_eta"],
+                first["source_arrays"],
+                second["source_eta"],
+                second["source_arrays"],
+                relative_tolerance=controls["relative_tolerance"],
+                absolute_tolerance=controls["absolute_tolerance"],
+                feature_eta=controls["feature_eta"],
+                relative_scale=controls["relative_scale"],
+            )
+        )
+    return {
+        "k": products["k"],
+        "source_comparisons": comparisons,
+        "native_state_readback_available": False,
+        "scientific_acceptance": False,
+    }
+
+
+def _observation_array_bytes(value):
+    """Count serialized array bytes before creating a retained artifact."""
+
+    if isinstance(value, numpy.ndarray):
+        return int(value.nbytes)
+    if isinstance(value, Mapping):
+        return sum(_observation_array_bytes(item) for item in value.values())
+    if isinstance(value, (tuple, list)):
+        return sum(_observation_array_bytes(item) for item in value)
+    return 0
+
+
+def _prune_attempt_products(root, prefix, reason):
+    """Record unavailable products before removing one attempt's files."""
+
+    ancestor = Path(root).resolve()
+    for component in (*Path(prefix).parts, "products"):
+        ancestor /= component
+        if ancestor.is_symlink():
+            raise ValueError("Attempt products contain a symbolic link")
+    directory = evidence_assets.contained_path(root, f"{prefix}/products")
+    if not directory.exists():
+        return
+    paths = []
+    for path in directory.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Attempt products contain a symbolic link")
+        if path.is_file():
+            paths.append(path.relative_to(Path(root).resolve()).as_posix())
+    sidecar = evidence_assets.contained_path(
+        root, f"{prefix}/pruned-products.json"
+    )
+    if sidecar.exists():
+        prior = json.loads(sidecar.read_text(encoding="utf-8"))
+        paths = sorted(set(paths) | set(prior.get("unavailable_products", [])))
+    record = {
+        "schema_version": 1,
+        "status": "pending",
+        "reason": reason,
+        "unavailable_products": sorted(paths),
+    }
+    evidence_assets.write_json_artifact(
+        root, f"{prefix}/pruned-products.json", record
+    )
+    shutil.rmtree(directory)
+    record["status"] = "pruned"
+    evidence_assets.write_json_artifact(
+        root, f"{prefix}/pruned-products.json", record
+    )
+
+
+def _cleanup_abandoned_attempts(root):
+    """Finish cleanup after a producer exited without its failure report."""
+
+    from copernican.lib.likelihoods.cmb.durable_history import (
+        _exclusive_file_lease,
+    )
+
+    root = Path(root).resolve()
+    for producer_path in (root / "cases").glob("*/*/producer.json"):
+        try:
+            producer = json.loads(producer_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if producer.get("retention", {}).get("cleanup_on_failure") is not True:
+            continue
+        prefix = producer_path.parent.relative_to(root).as_posix()
+        lock = evidence_assets.contained_path(root, f"{prefix}/.attempt.lock")
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(_exclusive_file_lease(lock))
+            except BlockingIOError:
+                # A live attempt owns its lease; never delete its products.
+                continue
+            else:
+                report_path = producer_path.parent / "report.json"
+                if report_path.exists():
+                    try:
+                        report = json.loads(
+                            report_path.read_text(encoding="utf-8")
+                        )
+                    except (OSError, ValueError):
+                        report = {}
+                    if report.get("parity_accepted") is True:
+                        continue
+                _prune_attempt_products(root, prefix, "abandoned attempt")
+
+
 def run_completion_point(
-    root: Path, case_id: str, *, contract=None, model_records=None
+    root: Path,
+    case_id: str,
+    *,
+    contract=None,
+    model_records=None,
+    retain_native_histories=False,
+    retain_work_cache=False,
+    retain_failed_diagnostics=False,
+    max_observation_bytes=1024**3,
 ) -> dict:
-    """Execute one exact frozen point and retain every completed raw product.
+    """Execute one exact frozen point with explicit native-history retention.
 
     This reports quantitative full-window parity separately from complete
     engine certification. Missing axis/consumer evidence never becomes a
@@ -1503,11 +1865,26 @@ def run_completion_point(
 
     from copernican.lib.likelihoods.cmb import cmb
     from copernican.lib.likelihoods.cmb.durable_history import (
+        _exclusive_file_lease,
         retain_durable_histories,
+        without_durable_histories,
     )
     from copernican.lib.likelihoods.cmb.runtime import evidence
 
+    if not isinstance(retain_native_histories, bool):
+        raise TypeError("Native-history retention must be boolean")
+    if not isinstance(retain_work_cache, bool):
+        raise TypeError("Work-cache retention must be boolean")
+    if not isinstance(retain_failed_diagnostics, bool):
+        raise TypeError("Failed-diagnostic retention must be boolean")
+    if (
+        not isinstance(max_observation_bytes, int)
+        or isinstance(max_observation_bytes, bool)
+        or max_observation_bytes <= 0
+    ):
+        raise ValueError("Observation limit must be a positive byte count")
     root = Path(root)
+    _cleanup_abandoned_attempts(root)
     records = (
         discover_cmb_model_records()
         if model_records is None
@@ -1563,260 +1940,343 @@ def run_completion_point(
     )
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     prefix = f"cases/{diagnostics._canonical_sha256(case_id)}/{stamp}"
-    report = {
-        "purpose": "ordinary_completion_point",
-        "case_id": case_id,
-        "accepted": False,
-        "completion_accepted": False,
-        "numerical_accepted": False,
-        "production_solve_completed": False,
-        "parity_accepted": False,
-        "source_identity": diagnostics.cmb_completion_source_identity(),
-        "checkout_provenance": checkout_provenance(repository),
-        "dependency_identity": dependency,
-        "request": request,
-        "requirement_sha256": diagnostics._canonical_sha256(requirement),
-        "reference_artifact": binding["reference_artifact"],
-        "physical_inputs": binding["physical_inputs"],
-        "observations": [],
-        "completion_contract_sha256": contract["contract_sha256"],
-    }
-    evidence_assets.write_json_artifact(
-        root, f"{prefix}/producer.json", report
-    )
-    current_sources = None
-    current_quadratures = []
-    projection_records = []
-    accepted_projection = None
-
-    def retain(kind, products):
-        """Persist borrowed arrays synchronously, before their owner exits."""
-
-        nonlocal current_sources, current_quadratures, accepted_projection
-        entry = evidence_assets.write_array_products(
-            root,
-            f"{prefix}/products/{len(report['observations']):05d}-{kind}",
-            products,
-        )
-        report["observations"].append({"kind": kind, "artifact": entry})
-        if kind == "sources":
-            current_sources = entry
-            current_quadratures = []
-        elif kind == "spectrum_quadrature" and "observable" in products:
-            current_quadratures.append(
-                {
-                    "artifact": entry,
-                    "observable": products["observable"],
-                    "primary": products["primary_component"],
-                    "secondary": products["secondary_component"],
-                    "log_k": numpy.array(products["log_k"], copy=True),
-                    "C_ell": numpy.array(products["C_ell"], copy=True),
-                    "primordial": numpy.array(
-                        products["primordial"], copy=True
-                    ),
-                }
-            )
-        elif kind == "projection" and current_sources is not None:
-            quadratures = _match_projection_quadratures(
-                root, products, current_quadratures
-            )
-            projection_records.append(
-                {
-                    "source": current_sources,
-                    "projection": entry,
-                    "quadratures": quadratures,
-                    "ell": numpy.array(products["ell"], copy=True),
-                    "k": numpy.array(products["k"], copy=True),
-                    "spectra": {
-                        str(name): numpy.array(values, copy=True)
-                        for name, values in products["spectra"].items()
-                    },
-                }
-            )
-        elif kind == "accepted_numerical_spectrum":
-            accepted_projection = next(
-                (
-                    record
-                    for record in reversed(projection_records)
-                    if numpy.array_equal(record["ell"], products["ell"])
-                    and numpy.array_equal(record["k"], products["k"])
-                    and all(
-                        name in record["spectra"]
-                        and numpy.array_equal(record["spectra"][name], values)
-                        for name, values in products["spectra"].items()
-                    )
-                    and set(record["quadratures"]) == set(record["spectra"])
+    with _exclusive_file_lease(
+        evidence_assets.contained_path(root, f"{prefix}/.attempt.lock")
+    ):
+        report = {
+            "purpose": "ordinary_completion_point",
+            "case_id": case_id,
+            "accepted": False,
+            "completion_accepted": False,
+            "numerical_accepted": False,
+            "production_solve_completed": False,
+            "parity_accepted": False,
+            "source_identity": diagnostics.cmb_completion_source_identity(),
+            "checkout_provenance": checkout_provenance(repository),
+            "dependency_identity": dependency,
+            "request": request,
+            "requirement_sha256": diagnostics._canonical_sha256(requirement),
+            "reference_artifact": binding["reference_artifact"],
+            "physical_inputs": binding["physical_inputs"],
+            "observations": [],
+            "retention": {
+                "native_refinement": (
+                    "full"
+                    if retain_native_histories
+                    else "source_histories_only"
                 ),
-                None,
-            )
-        evidence_assets.write_json_artifact(
-            root,
-            f"{prefix}/observations.json",
-            {"products": report["observations"]},
-        )
-
-    def execute_with_retention():
-        """Resume exact raw histories while measuring this producer's reuse."""
-
-        identity = {
-            name: dependency[name] for name in ("physical", "numerical")
-        }
-        with retain_durable_histories(root, identity, prefix) as durable:
-            try:
-                with evidence.capture_completed_cmb_products(retain):
-                    return cmb.compute_cmb_spectrum_from_contract(
-                        runtime,
-                        request["ells"],
-                        spectra=request["spectra"],
-                        workload="full_spectrum",
-                        solver="ccmbs",
-                    )
-            finally:
-                previous = report.get("durable_histories", {})
-                report["durable_histories"] = {
-                    "hits": previous.get("hits", 0) + durable.hits,
-                    "writes": previous.get("writes", 0) + durable.writes,
-                    "product_hits": previous.get("product_hits", 0)
-                    + durable.product_hits,
-                    "product_writes": previous.get("product_writes", 0)
-                    + durable.product_writes,
-                }
-
-    started = time.perf_counter()
-    try:
-        photon_screen = _screen_completion_photon_density(runtime, reference)
-        report["photon_density_screen"] = photon_screen
-        if (
-            photon_screen["relative_difference"]
-            > photon_screen["screen_threshold"]
-        ):
-            raise ValueError(
-                "Declared and reference photon densities differ beyond "
-                "the physical-matching budget"
-            )
-        screening = _screen_completion_reionization(runtime, reference)
-        report["reionization_screen"] = screening
-        if screening["maximum_relative_difference"] > (
-            screening["screen_threshold"]
-            + screening["background_resolution_difference"]
-        ):
-            raise ValueError(
-                "Declared and reference reionization histories differ "
-                "beyond the physical-matching budget"
-            )
-        if _experimental_reference_inputs(reference) is not None:
-            report["experimental_background_screen"] = (
-                _screen_experimental_background(runtime, reference)
-            )
-        # Do not attribute unrelated process-local cache entries to this
-        # attempt; validated durable products have their own provenance.
-        cache.clear_cmb_caches()
-        execute_with_retention()
-        result = cmb._LAST_CMB_RESULT.get()
-        result.raise_for_failure()
-        if result.solver_id != "ccmbs":
-            raise ValueError(
-                "An independent reference cannot substitute for CCMBS"
-            )
-        actual = diagnostics._ordinary_parity_payload(
-            result,
-            ell_values=request["ells"],
-            spectra=request["spectra"],
-        )
-        actual["raw_units"] = "dimensionless"
-        report["actual"] = diagnostics._jsonable(actual)
-        report["output_artifact"] = evidence_assets.write_array_products(
-            root,
-            f"{prefix}/output",
-            {
-                "ell": numpy.asarray(request["ells"]),
-                "raw_spectra": {
-                    name: numpy.asarray(values["C_ell"])
-                    for name, values in actual["spectra"].items()
-                },
-                "public_spectra": dict(result.spectra),
+                "work_cache": (
+                    "persistent" if retain_work_cache else "disabled"
+                ),
+                "failed_diagnostics": retain_failed_diagnostics,
+                "cleanup_on_failure": not retain_failed_diagnostics,
+                "observation_limit_bytes": max_observation_bytes,
             },
+            "completion_contract_sha256": contract["contract_sha256"],
+        }
+        evidence_assets.write_json_artifact(
+            root, f"{prefix}/producer.json", report
         )
-        # A returned production spectrum has not yet established the
-        # independent completion axes, including physical-domain support.
-        report["production_solve_completed"] = True
-        report["comparison"] = diagnostics.compare_cmb_completion_spectra(
-            actual,
-            reference,
-            requirement,
-        )
-        report["parity_accepted"] = report["comparison"]["accepted"]
-        previous_count = sum(
-            row["kind"] != "accepted_numerical_spectrum"
-            for row in report["observations"]
-        )
-        repeated = execute_with_retention()
-        report["repeat"] = {
-            "identical": all(
-                numpy.array_equal(result.spectra[name], repeated[name])
-                for name in request["spectra"]
-            ),
-            "new_numerical_products": sum(
+        current_sources = None
+        current_quadratures = []
+        projection_records = []
+        accepted_projection = None
+        retained_bytes = 0
+
+        def retain(kind, products):
+            """Persist borrowed arrays before their owner exits."""
+
+            nonlocal current_sources, current_quadratures, accepted_projection
+            nonlocal retained_bytes
+            stem = (
+                f"{prefix}/products/{len(report['observations']):05d}-{kind}"
+            )
+            if kind == "native_refinement" and not retain_native_histories:
+                products = _compact_native_refinement(products)
+            logical_bytes = _observation_array_bytes(products)
+            if retained_bytes + logical_bytes > max_observation_bytes:
+                report["observations"].append(
+                    {
+                        "kind": kind,
+                        "retention": "omitted_storage_limit",
+                        "logical_array_bytes": logical_bytes,
+                    }
+                )
+                if kind == "sources":
+                    current_sources = None
+                    current_quadratures = []
+                evidence_assets.write_json_artifact(
+                    root,
+                    f"{prefix}/observations.json",
+                    {"products": report["observations"]},
+                )
+                return
+            entry = evidence_assets.write_array_products(root, stem, products)
+            retained_bytes += logical_bytes
+            report["observations"].append({"kind": kind, "artifact": entry})
+            if kind == "sources":
+                current_sources = entry
+                current_quadratures = []
+            elif kind == "spectrum_quadrature" and "observable" in products:
+                current_quadratures.append(
+                    {
+                        "artifact": entry,
+                        "observable": products["observable"],
+                        "primary": products["primary_component"],
+                        "secondary": products["secondary_component"],
+                        "log_k": numpy.array(products["log_k"], copy=True),
+                        "C_ell": numpy.array(products["C_ell"], copy=True),
+                        "primordial": numpy.array(
+                            products["primordial"], copy=True
+                        ),
+                    }
+                )
+            elif kind == "projection" and current_sources is not None:
+                quadratures = _match_projection_quadratures(
+                    root, products, current_quadratures
+                )
+                projection_records.append(
+                    {
+                        "source": current_sources,
+                        "projection": entry,
+                        "quadratures": quadratures,
+                        "ell": numpy.array(products["ell"], copy=True),
+                        "k": numpy.array(products["k"], copy=True),
+                        "spectra": {
+                            str(name): numpy.array(values, copy=True)
+                            for name, values in products["spectra"].items()
+                        },
+                    }
+                )
+            elif kind == "accepted_numerical_spectrum":
+                accepted_projection = next(
+                    (
+                        record
+                        for record in reversed(projection_records)
+                        if numpy.array_equal(record["ell"], products["ell"])
+                        and numpy.array_equal(record["k"], products["k"])
+                        and all(
+                            name in record["spectra"]
+                            and numpy.array_equal(
+                                record["spectra"][name], values
+                            )
+                            for name, values in products["spectra"].items()
+                        )
+                        and set(record["quadratures"])
+                        == set(record["spectra"])
+                    ),
+                    None,
+                )
+            evidence_assets.write_json_artifact(
+                root,
+                f"{prefix}/observations.json",
+                {"products": report["observations"]},
+            )
+
+        def execute_with_retention():
+            """Resume exact histories and measure this producer's reuse."""
+
+            identity = {
+                name: dependency[name] for name in ("physical", "numerical")
+            }
+            scope = (
+                retain_durable_histories(
+                    root, identity, prefix, checkpoint_only=True
+                )
+                if retain_work_cache
+                else without_durable_histories()
+            )
+            with scope as durable:
+                try:
+                    with evidence.capture_completed_cmb_products(retain):
+                        return cmb.compute_cmb_spectrum_from_contract(
+                            runtime,
+                            request["ells"],
+                            spectra=request["spectra"],
+                            workload="full_spectrum",
+                            solver="ccmbs",
+                        )
+                finally:
+                    if durable is not None:
+                        previous = report.get("durable_histories", {})
+                        report["durable_histories"] = {
+                            "hits": previous.get("hits", 0) + durable.hits,
+                            "writes": previous.get("writes", 0)
+                            + durable.writes,
+                            "product_hits": previous.get("product_hits", 0)
+                            + durable.product_hits,
+                            "product_writes": previous.get("product_writes", 0)
+                            + durable.product_writes,
+                        }
+
+        started = time.perf_counter()
+        try:
+            photon_screen = _screen_completion_photon_density(
+                runtime, reference
+            )
+            report["photon_density_screen"] = photon_screen
+            if (
+                photon_screen["relative_difference"]
+                > photon_screen["screen_threshold"]
+            ):
+                raise ValueError(
+                    "Declared and reference photon densities differ beyond "
+                    "the physical-matching budget"
+                )
+            screening = _screen_completion_reionization(runtime, reference)
+            report["reionization_screen"] = screening
+            if screening["maximum_relative_difference"] > (
+                screening["screen_threshold"]
+                + screening["background_resolution_difference"]
+            ):
+                raise ValueError(
+                    "Declared and reference reionization histories differ "
+                    "beyond the physical-matching budget"
+                )
+            if _experimental_reference_inputs(reference) is not None:
+                report["experimental_background_screen"] = (
+                    _screen_experimental_background(runtime, reference)
+                )
+            # Do not attribute unrelated process-local cache entries to this
+            # attempt; validated durable products have their own provenance.
+            cache.clear_cmb_caches()
+            execute_with_retention()
+            result = cmb._LAST_CMB_RESULT.get()
+            result.raise_for_failure()
+            if result.solver_id != "ccmbs":
+                raise ValueError(
+                    "An independent reference cannot substitute for CCMBS"
+                )
+            actual = diagnostics._ordinary_parity_payload(
+                result,
+                ell_values=request["ells"],
+                spectra=request["spectra"],
+            )
+            actual["raw_units"] = "dimensionless"
+            report["actual"] = diagnostics._jsonable(actual)
+            report["output_artifact"] = evidence_assets.write_array_products(
+                root,
+                f"{prefix}/output",
+                {
+                    "ell": numpy.asarray(request["ells"]),
+                    "raw_spectra": {
+                        name: numpy.asarray(values["C_ell"])
+                        for name, values in actual["spectra"].items()
+                    },
+                    "public_spectra": dict(result.spectra),
+                },
+            )
+            # A returned production spectrum has not yet established the
+            # independent completion axes, including physical-domain support.
+            report["production_solve_completed"] = True
+            report["comparison"] = diagnostics.compare_cmb_completion_spectra(
+                actual,
+                reference,
+                requirement,
+            )
+            report["parity_accepted"] = report["comparison"]["accepted"]
+            previous_count = sum(
                 row["kind"] != "accepted_numerical_spectrum"
                 for row in report["observations"]
             )
-            - previous_count,
-        }
-        if (
-            not report["repeat"]["identical"]
-            or report["repeat"]["new_numerical_products"]
+            repeated = execute_with_retention()
+            report["repeat"] = {
+                "identical": all(
+                    numpy.array_equal(result.spectra[name], repeated[name])
+                    for name in request["spectra"]
+                ),
+                "new_numerical_products": sum(
+                    row["kind"] != "accepted_numerical_spectrum"
+                    for row in report["observations"]
+                )
+                - previous_count,
+            }
+            if (
+                not report["repeat"]["identical"]
+                or report["repeat"]["new_numerical_products"]
+            ):
+                report["parity_accepted"] = False
+        except (
+            Exception,
+            KeyboardInterrupt,
+        ) as error:  # DEVCOV_ALLOW_BROAD_ONCE
+            # Preserve typed failure and incomplete cancellation in the report.
+            report["failure"] = diagnostics._diagnostic_failure(error)
+            report["cancelled"] = isinstance(error, KeyboardInterrupt)
+        prune_failed = not report["parity_accepted"] and not (
+            retain_failed_diagnostics
+        )
+        if prune_failed:
+            _prune_attempt_products(root, prefix, "unsuccessful attempt")
+            report["observations"] = [
+                (
+                    {
+                        "kind": row["kind"],
+                        "retention": "pruned_unsuccessful_attempt",
+                        "former_artifact": row["artifact"],
+                    }
+                    if "artifact" in row
+                    else row
+                )
+                for row in report["observations"]
+            ]
+            if report["observations"]:
+                evidence_assets.write_json_artifact(
+                    root,
+                    f"{prefix}/observations.json",
+                    {"products": report["observations"]},
+                )
+        if accepted_projection is not None and not prune_failed:
+            report["raw_products"] = evidence_assets.write_json_artifact(
+                root,
+                f"{prefix}/raw-products.json",
+                {
+                    "schema_version": 3,
+                    "source": accepted_projection["source"],
+                    "projection": accepted_projection["projection"],
+                    "quadratures": accepted_projection["quadratures"],
+                },
+            )
+        report["incomplete_requirements"] = []
+        if not report["parity_accepted"]:
+            report["incomplete_requirements"].append(
+                "accepted ordinary full-window physical comparison"
+            )
+        if "raw_products" not in report:
+            report["incomplete_requirements"].append(
+                "accepted projection and quadrature readback"
+            )
+        if not retain_native_histories or any(
+            row["kind"] == "native_refinement" and "artifact" not in row
+            for row in report["observations"]
         ):
-            report["parity_accepted"] = False
-    except (Exception, KeyboardInterrupt) as error:  # DEVCOV_ALLOW_BROAD_ONCE
-        # This explicit evidence boundary retains typed solver failure and
-        # incomplete cancellation, together with all completed raw products.
-        report["failure"] = diagnostics._diagnostic_failure(error)
-        report["cancelled"] = isinstance(error, KeyboardInterrupt)
-    # Failed numerical attempts may still contain useful completed products.
-    # Keep their chain without manufacturing a completion certificate.
-    if accepted_projection is not None:
-        report["raw_products"] = evidence_assets.write_json_artifact(
+            report["incomplete_requirements"].append(
+                "independent native-state history readback"
+            )
+        report["incomplete_requirements"].extend(
+            (
+                "independent physical-domain and numerical-axis verification",
+                "durable graph and real-consumer verification",
+            )
+        )
+        report["elapsed_seconds"] = time.perf_counter() - started
+        report["retention"]["observed_array_bytes"] = retained_bytes
+        report["performance"] = diagnostics._jsonable(
+            cache.latest_cmb_performance_record()
+        )
+        path = root / prefix / "report.json"
+        diagnostics.write_cmb_parity_matrix_report(report, path)
+        retained = read_cmb_parity_matrix_report(path)
+        entry = {
+            "path": f"{prefix}/report.json",
+            "sha256": evidence_assets._file_sha256(path),
+        }
+        evidence_assets.write_json_artifact(
             root,
-            f"{prefix}/raw-products.json",
-            {
-                "schema_version": 3,
-                "source": accepted_projection["source"],
-                "projection": accepted_projection["projection"],
-                "quadratures": accepted_projection["quadratures"],
-            },
+            f"cases/{diagnostics._canonical_sha256(case_id)}/latest.json",
+            entry,
         )
-    report["incomplete_requirements"] = []
-    if not report["parity_accepted"]:
-        report["incomplete_requirements"].append(
-            "accepted ordinary full-window physical comparison"
-        )
-    if "raw_products" not in report:
-        report["incomplete_requirements"].append(
-            "accepted projection and quadrature readback"
-        )
-    report["incomplete_requirements"].extend(
-        (
-            "independent physical-domain and numerical-axis verification",
-            "durable graph and real-consumer verification",
-        )
-    )
-    report["elapsed_seconds"] = time.perf_counter() - started
-    report["performance"] = diagnostics._jsonable(
-        cache.latest_cmb_performance_record()
-    )
-    path = root / prefix / "report.json"
-    diagnostics.write_cmb_parity_matrix_report(report, path)
-    retained = read_cmb_parity_matrix_report(path)
-    entry = {
-        "path": f"{prefix}/report.json",
-        "sha256": evidence_assets._file_sha256(path),
-    }
-    evidence_assets.write_json_artifact(
-        root,
-        f"cases/{diagnostics._canonical_sha256(case_id)}/latest.json",
-        entry,
-    )
-    return retained
+        return retained
 
 
 def run_completion_baseline(root: Path) -> dict:
@@ -1979,7 +2439,7 @@ def main(argv: list[str] | None = None) -> int:
         "--completion-point",
         help=(
             "execute one exact frozen comparable point "
-            "and retain raw observations"
+            "with bounded observation retention"
         ),
     )
     group.add_argument(
@@ -2002,10 +2462,47 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=_output_root() / "ccmbs-acceptance" / "completion-evidence",
     )
+    parser.add_argument(
+        "--retain-native-histories",
+        action="store_true",
+        help="include full native histories within the observation limit",
+    )
+    parser.add_argument(
+        "--retain-work-cache",
+        action="store_true",
+        help="persist one identity-bound restart checkpoint",
+    )
+    parser.add_argument(
+        "--retain-failed-diagnostics",
+        action="store_true",
+        help="keep bounded diagnostic observations from an unsuccessful run",
+    )
+    parser.add_argument(
+        "--observation-limit-mib",
+        type=int,
+        help="limit retained array payloads in MiB (default: 1024)",
+    )
     args = parser.parse_args(argv)
+    if (
+        args.retain_native_histories
+        or args.retain_work_cache
+        or args.retain_failed_diagnostics
+        or args.observation_limit_mib is not None
+    ) and not args.completion_point:
+        parser.error("retention options require --completion-point")
+    if args.observation_limit_mib is not None and (
+        args.observation_limit_mib <= 0
+    ):
+        parser.error("observation limit must be positive")
     if args.completion_point:
         report = run_completion_point(
-            args.evidence_root, args.completion_point
+            args.evidence_root,
+            args.completion_point,
+            retain_native_histories=args.retain_native_histories,
+            retain_work_cache=args.retain_work_cache,
+            retain_failed_diagnostics=args.retain_failed_diagnostics,
+            max_observation_bytes=(args.observation_limit_mib or 1024)
+            * 1024**2,
         )
         print(
             json.dumps(

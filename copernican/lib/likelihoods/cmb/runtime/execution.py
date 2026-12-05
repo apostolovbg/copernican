@@ -23,10 +23,11 @@ from ..durable_history import (
     BDFCheckpoint,
     RKCheckpoint,
     active_durable_histories,
+    active_durable_products,
     product_fingerprint,
 )
 from ..errors import ConvergenceError, classify_exception, failure_context
-from . import cache
+from . import cache, scaled_arithmetic
 from .adaptive import (
     AdaptiveNonConvergenceError,
     ConvergenceEstimate,
@@ -1073,6 +1074,11 @@ def _compute_custom_cmb_spectrum_data_impl(
         background_digest.hexdigest(),
     )
 
+    if scaled_arithmetic._NORMALIZED_BDF_VERSION is not None:
+        source_history_cache_prefix += (
+            ("normalized_bdf", scaled_arithmetic._NORMALIZED_BDF_VERSION),
+        )
+
     def _source_history_cache_key(mode_k_value: float) -> tuple[Any, ...]:
         """Return an exact cache key for one parameter/grid source history."""
 
@@ -1117,6 +1123,10 @@ def _compute_custom_cmb_spectrum_data_impl(
             "numerical",
         }
     }
+    if scaled_arithmetic._NORMALIZED_BDF_VERSION is not None:
+        native_structure["_engine_normalized_bdf_version"] = (
+            scaled_arithmetic._NORMALIZED_BDF_VERSION
+        )
     native_accuracy = dict(
         native_structure.get("_engine_accuracy_controls", {})
     )
@@ -1844,14 +1854,9 @@ def _compute_custom_cmb_spectrum_data_impl(
         for slot_plan in execution_plan.equation_slot_plans
     )
     equation_program = _compile_equation_program(equation_program_specs)
-    scalar_base_context_cache: dict[
-        tuple[float, tuple[tuple[str, float], ...]],
-        dict[str, Any],
-    ] = {}
-    scalar_background_context_cache: dict[
-        tuple[int, float, float], tuple[float, dict[str, float]]
-    ] = {}
-    momentum_grid_context_cache: dict[float, dict[str, Any]] = {}
+    scalar_base_context_cache = cache._StageContextCache()
+    scalar_background_context_cache = cache._StageContextCache()
+    momentum_grid_context_cache = cache._StageContextCache()
 
     generated_final_phase_step = float(numerics.evolution_phase_step)
     exact_collision_phase_cap = any(
@@ -2068,25 +2073,38 @@ def _compute_custom_cmb_spectrum_data_impl(
         )
 
     def make_bdf_checkpoint(
-        wave, override, initial, eta, scales, rtol, atol, affine, vectorized
+        wave,
+        override,
+        initial,
+        eta,
+        scales,
+        rtol,
+        atol,
+        affine,
+        vectorized,
+        normalized,
     ):
         """Bind continuous solver state to its exact inputs and algorithm."""
 
+        numerical_identity = {
+            "initial": numpy.asarray(initial),
+            "eta": numpy.asarray(eta),
+            "scales": numpy.asarray(scales),
+            "rtol": float(rtol),
+            "atol": float(atol),
+            "affine": bool(affine),
+            "vectorized": bool(vectorized),
+        }
+        if normalized:
+            numerical_identity["normalized_rhs"] = (
+                scaled_arithmetic._NORMALIZED_BDF_VERSION
+                or "scaled-arithmetic-v1"
+            )
         key = (
             "continuous_bdf",
             _native_history_key(float(wave), override),
             bdf_implementation_identity(),
-            product_fingerprint(
-                {
-                    "initial": numpy.asarray(initial),
-                    "eta": numpy.asarray(eta),
-                    "scales": numpy.asarray(scales),
-                    "rtol": float(rtol),
-                    "atol": float(atol),
-                    "affine": bool(affine),
-                    "vectorized": bool(vectorized),
-                }
-            ),
+            product_fingerprint(numerical_identity),
         )
         return BDFCheckpoint(active_durable_histories(), key)
 
@@ -2143,6 +2161,7 @@ def _compute_custom_cmb_spectrum_data_impl(
 
         override = evolution_sample_count_override
         durable = active_durable_histories()
+        durable_products = active_durable_products()
 
         def make_rk_checkpoint(
             group_waves, eta, states, required, active, split, relaxation
@@ -2188,7 +2207,7 @@ def _compute_custom_cmb_spectrum_data_impl(
                 and override is None
                 and not diagnostic_source_audit
                 and not stage_diagnostic_k_values
-                and durable is not None
+                and durable_products is not None
             ):
 
                 def retain_completed_primary_mode(wave, sink):
@@ -2245,12 +2264,18 @@ def _compute_custom_cmb_spectrum_data_impl(
                 native_reused_primary_waves.add(float(wave))
         fresh_sinks = {}
         if missing:
-            stream_completed = override is None and durable is not None
+            stream_completed = (
+                override is None and durable_products is not None
+            )
             streamed_mode_waves = set()
+            prepublished_mode_waves = set()
 
             def retain_completed_native_mode(wave, sink):
                 """Publish one completed pilot or probe before its peers."""
 
+                if float(wave) in prepublished_mode_waves:
+                    prepublished_mode_waves.remove(float(wave))
+                    return
                 cache.set_cmb_evolution_history(
                     _native_history_key(wave, override),
                     sink["evolution_eta"],
@@ -2263,8 +2288,17 @@ def _compute_custom_cmb_spectrum_data_impl(
                 if source_probe is not None:
                     streamed_source_probe_waves.add(float(wave))
 
+            def _prepublish_native_mode(wave, sink):
+                """Publish once while the mapped mirror is still available."""
+
+                retain_completed_native_mode(wave, sink)
+                prepublished_mode_waves.add(float(wave))
+
             callback_options = (
-                {"completed_mode_callback": retain_completed_native_mode}
+                {
+                    "completed_mode_callback": retain_completed_native_mode,
+                    "prepublish_mode_callback": _prepublish_native_mode,
+                }
                 if stream_completed
                 else {}
             )
@@ -3222,6 +3256,8 @@ def _compute_custom_cmb_spectrum_data_impl(
                     intermediate_sample_count
                 )
                 if has_completed_cmb_product_capture():
+                    history_rt = adaptive_controls.evolution_relative_tolerance
+                    history_at = adaptive_controls.evolution_absolute_tolerance
                     publish_completed_cmb_products(
                         "native_refinement",
                         {
@@ -3229,6 +3265,12 @@ def _compute_custom_cmb_spectrum_data_impl(
                             "base": base_history_sink,
                             "coarse": coarse_history_sink,
                             "intermediate": intermediate_history_sink,
+                            "comparison": {
+                                "relative_tolerance": history_rt,
+                                "absolute_tolerance": history_at,
+                                "feature_eta": dict(history_feature_eta),
+                                "relative_scale": "history_amplitude",
+                            },
                         },
                     )
                 update_source_error_envelope(
@@ -3997,7 +4039,7 @@ def _compute_custom_cmb_spectrum_data_impl(
         projection_peak_kernel_bytes = 0
         projection_peak_live_modes = 0
         projection_peak_bessel_cells = 0
-        direct_durable = active_durable_histories()
+        direct_durable = active_durable_products()
         direct_hits = 0
         direct_writes = 0
 
@@ -4830,7 +4872,7 @@ def _compute_custom_cmb_spectrum_data_impl(
                 )
                 for name in source_names
             }
-            durable_projection = active_durable_histories()
+            durable_projection = active_durable_products()
             projection_checkpoint_key = None
             projection_previous_hits = 0
             projection_previous_writes = 0
@@ -6850,7 +6892,7 @@ def _compute_custom_cmb_spectrum_data_impl(
         total_seconds=elapsed_seconds,
     )
     runtime_envelope.update(timing_snapshot)
-    durable_sources = active_durable_histories()
+    durable_sources = active_durable_products()
     if durable_sources is not None:
         runtime_envelope["durable_source_waves"] = [
             {"k": float(wave), "key_sha256": token}
@@ -7232,7 +7274,7 @@ def _compute_production_refinement(
     exact_refinement_reuse = bool(
         refined_timer.cache_state == "exact_cache_hit"
     )
-    durable = active_durable_histories()
+    durable = active_durable_products()
     durable_new_waves = set()
     if durable is not None:
         base_native = {

@@ -6,7 +6,7 @@
 **Maintenance Stance:** active
 **Compatibility Policy:** forward-only
 **Versioning Mode:** versioned
-**Last Updated:** 2026-08-18
+**Last Updated:** 2026-12-05
 **DevCovenant Version:** 1.0.1b6
 
 <!-- DEVCOV:BEGIN -->
@@ -250,6 +250,8 @@ skipped_globs:
 - devcovenant/logs/**
 - devcovenant/registry/runtime/**
 - '*_old.*'
+- .DS_Store
+- '**/.DS_Store'
 - .matplotlib-cache/**
 - copernican/rng_minigames/**/ai_settings.yml
 - devcovenant/**

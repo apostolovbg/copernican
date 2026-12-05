@@ -9,8 +9,11 @@ import json
 import keyword
 import math
 import os
+import sys
+from collections import ChainMap, OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
 import numpy
@@ -41,7 +44,19 @@ from .background import (
     _physical_runtime_scalars,
     _resolve_declared_accuracy_controls,
 )
-from .history_store import allocate_native_history
+from .history_store import (
+    _enable_native_history_mirror,
+    _write_native_history_rows,
+    allocate_native_history,
+)
+from .scaled_arithmetic import (
+    NormalizedHistories,
+    ScaledArray,
+    ScaledContext,
+    compile_scaled_expression,
+    physical_array,
+    scaled_gradient,
+)
 
 _NEUTRINO_TEMPERATURE_EV_PER_K = (4.0 / 11.0) ** (
     1.0 / 3.0
@@ -478,11 +493,171 @@ def describe_declared_execution_schedule(
     }
 
 
+def _sample_history_splines(
+    grid: numpy.ndarray,
+    samples: numpy.ndarray,
+    target: numpy.ndarray,
+    amplitudes: numpy.ndarray,
+    *,
+    core: slice = slice(None),
+    first_endpoint: bool = True,
+    last_endpoint: bool = True,
+) -> numpy.ndarray:
+    """Evaluate the same shape-preserving spline on a native-grid window."""
+
+    scaled = samples / amplitudes
+    intervals = numpy.diff(grid)
+    slopes = numpy.diff(scaled, axis=0) / intervals[:, numpy.newaxis]
+    derivatives = numpy.zeros_like(scaled)
+    if grid.size == 2:
+        derivatives[:] = slopes[0]
+    else:
+        left, right = slopes[:-1], slopes[1:]
+        same_sign = (
+            (numpy.sign(left) == numpy.sign(right))
+            & (left != 0)
+            & (right != 0)
+        )
+        smaller = numpy.copysign(numpy.minimum(abs(left), abs(right)), left)
+        left_ratio = numpy.divide(
+            smaller, left, out=numpy.zeros_like(left), where=same_sign
+        )
+        right_ratio = numpy.divide(
+            smaller, right, out=numpy.zeros_like(right), where=same_sign
+        )
+        weight_left = (2 * intervals[1:] + intervals[:-1])[:, numpy.newaxis]
+        weight_right = (intervals[1:] + 2 * intervals[:-1])[:, numpy.newaxis]
+        denominator = weight_left * left_ratio + weight_right * right_ratio
+        derivatives[1:-1] = numpy.divide(
+            (weight_left + weight_right) * smaller,
+            denominator,
+            out=numpy.zeros_like(left),
+            where=same_sign,
+        )
+        for enabled, endpoint, first, second, width, next_width in (
+            (
+                first_endpoint,
+                0,
+                slopes[0],
+                slopes[1],
+                intervals[0],
+                intervals[1],
+            ),
+            (
+                last_endpoint,
+                -1,
+                slopes[-1],
+                slopes[-2],
+                intervals[-1],
+                intervals[-2],
+            ),
+        ):
+            if not enabled:
+                continue
+            edge = ((2 * width + next_width) * first - width * second) / (
+                width + next_width
+            )
+            edge = numpy.where(
+                numpy.sign(edge) != numpy.sign(first), 0.0, edge
+            )
+            edge = numpy.where(
+                (numpy.sign(first) != numpy.sign(second))
+                & (abs(edge) > 3 * abs(first)),
+                3 * first,
+                edge,
+            )
+            derivatives[endpoint] = edge
+    return (
+        CubicHermiteSpline(
+            grid[core],
+            scaled[core],
+            derivatives[core],
+            axis=0,
+            extrapolate=False,
+        )(target)
+        * amplitudes
+    )
+
+
+def _select_native_history_rows(
+    rows: numpy.ndarray,
+    start: int,
+    stop: int,
+    columns: slice | tuple[int, ...],
+) -> numpy.ndarray:
+    """Select exact states while reading contiguous native-time rows."""
+
+    block = rows[start:stop]
+    if isinstance(columns, slice):
+        return block[:, columns]
+    return numpy.take(block, columns, axis=1)
+
+
+def _interpolate_native_history_rows(
+    grid: numpy.ndarray,
+    target: numpy.ndarray,
+    names: tuple[str, ...],
+    rows: numpy.ndarray,
+    columns: tuple[int, ...],
+) -> dict[str, numpy.ndarray]:
+    """Stream interleaved native states with one-node spline overlaps."""
+
+    first_column = columns[0]
+    contiguous = columns == tuple(
+        range(first_column, first_column + len(columns))
+    )
+
+    selection = (
+        slice(first_column, first_column + len(columns))
+        if contiguous
+        else columns
+    )
+
+    # One neighbor on either side supplies the identical interior slope at
+    # each window edge. The output keeps each sampled state contiguous.
+    step = _HISTORY_INTERPOLATION_CELL_BUDGET // len(names) - 3
+    amplitudes = numpy.zeros(len(names), dtype=float)
+    for start in range(0, grid.size, step):
+        samples = _select_native_history_rows(
+            rows, start, min(start + step, grid.size), selection
+        )
+        if not numpy.all(numpy.isfinite(samples)):
+            raise ValueError(
+                "Native histories must be finite matching vectors"
+            )
+        amplitudes = numpy.maximum(
+            amplitudes, numpy.max(numpy.abs(samples), axis=0)
+        )
+    amplitudes = numpy.where(amplitudes > 0, amplitudes, 1.0)
+    locations = numpy.clip(
+        numpy.searchsorted(grid, target, side="right") - 1, 0, grid.size - 2
+    )
+    result = numpy.empty((target.size, len(names)), dtype=float, order="F")
+    for start in range(0, grid.size - 1, step):
+        stop = min(start + step, grid.size - 1)
+        selected = numpy.flatnonzero((locations >= start) & (locations < stop))
+        left = max(0, start - 1)
+        right = min(grid.size, stop + 2)
+        result[selected] = _sample_history_splines(
+            grid[left:right],
+            _select_native_history_rows(rows, left, right, selection),
+            target[selected],
+            amplitudes,
+            core=slice(start - left, stop - left + 1),
+            first_endpoint=left == 0,
+            last_endpoint=right == grid.size,
+        )
+    return {name: result[:, index] for index, name in enumerate(names)}
+
+
 def _interpolate_declared_histories(
     eta: numpy.ndarray,
     histories: Mapping[str, numpy.ndarray],
     target_eta: numpy.ndarray,
-) -> dict[str, numpy.ndarray]:
+    *,
+    native_rows: numpy.ndarray | None = None,
+    native_columns: tuple[int, ...] | None = None,
+) -> Mapping[str, Any]:
     """Sample a C1, shape-preserving interpolant of actual native states.
 
     Differentiating linearly resampled metric histories produces artificial
@@ -490,6 +665,15 @@ def _interpolate_declared_histories(
     and avoid reciprocal-slope overflow for tiny kinetic moments.
     """
 
+    if isinstance(histories, NormalizedHistories):
+        normalized = _interpolate_declared_histories(
+            eta,
+            histories.normalized,
+            target_eta,
+            native_rows=native_rows,
+            native_columns=native_columns,
+        )
+        return NormalizedHistories(normalized, histories.scales)
     grid = numpy.asarray(eta, dtype=float)
     target = numpy.asarray(target_eta, dtype=float)
     names = tuple(histories)
@@ -508,9 +692,43 @@ def _interpolate_declared_histories(
         raise ValueError(
             "History interpolation requires ordered supported coordinates"
         )
-    # Large native histories are often mapped to disk. Bound temporary
-    # interpolation arrays by state columns while preserving the same
-    # per-state spline, support, and arithmetic.
+    if native_rows is not None or native_columns is not None:
+        if native_rows is None or native_columns is None:
+            raise ValueError("Native history rows require matching columns")
+        rows = numpy.asarray(native_rows)
+        columns = tuple(native_columns)
+        if (
+            rows.ndim != 2
+            or rows.shape[0] != grid.size
+            or rows.dtype != numpy.dtype(float)
+            or len(columns) != len(names)
+            or any(
+                isinstance(index, (bool, numpy.bool_))
+                or not isinstance(index, (int, numpy.integer))
+                or not 0 <= index < rows.shape[1]
+                for index in columns
+            )
+        ):
+            raise ValueError("Native history rows require matching columns")
+        for name, index in zip(names, columns):
+            values = numpy.asarray(histories[name], dtype=float)
+            expected = rows[:, index]
+            if (
+                values.shape != expected.shape
+                or values.strides != expected.strides
+                or values.ctypes.data != expected.ctypes.data
+            ):
+                raise ValueError("Native history columns do not match rows")
+        if (
+            target.size
+            and rows.flags.c_contiguous
+            and grid.size * len(names) > _HISTORY_INTERPOLATION_CELL_BUDGET
+            and len(names) * 4 <= _HISTORY_INTERPOLATION_CELL_BUDGET
+        ):
+            return _interpolate_native_history_rows(
+                grid, target, names, rows, columns
+            )
+    # General input mappings retain the bounded state-column path.
     block_size = max(1, _HISTORY_INTERPOLATION_CELL_BUDGET // grid.size)
     result = {}
     for start in range(0, len(names), block_size):
@@ -530,63 +748,8 @@ def _interpolate_declared_histories(
             )
         amplitudes = numpy.max(numpy.abs(samples), axis=0)
         amplitudes = numpy.where(amplitudes > 0, amplitudes, 1.0)
-        scaled = samples / amplitudes
-        intervals = numpy.diff(grid)
-        slopes = numpy.diff(scaled, axis=0) / intervals[:, numpy.newaxis]
-        derivatives = numpy.zeros_like(scaled)
-        if grid.size == 2:
-            derivatives[:] = slopes[0]
-        else:
-            left, right = slopes[:-1], slopes[1:]
-            same_sign = (
-                (numpy.sign(left) == numpy.sign(right))
-                & (left != 0)
-                & (right != 0)
-            )
-            smaller = numpy.copysign(
-                numpy.minimum(abs(left), abs(right)), left
-            )
-            left_ratio = numpy.divide(
-                smaller, left, out=numpy.zeros_like(left), where=same_sign
-            )
-            right_ratio = numpy.divide(
-                smaller, right, out=numpy.zeros_like(right), where=same_sign
-            )
-            weight_left = (2 * intervals[1:] + intervals[:-1])[
-                :, numpy.newaxis
-            ]
-            weight_right = (intervals[1:] + 2 * intervals[:-1])[
-                :, numpy.newaxis
-            ]
-            denominator = weight_left * left_ratio + weight_right * right_ratio
-            derivatives[1:-1] = numpy.divide(
-                (weight_left + weight_right) * smaller,
-                denominator,
-                out=numpy.zeros_like(left),
-                where=same_sign,
-            )
-            for endpoint, first, second, width, next_width in (
-                (0, slopes[0], slopes[1], intervals[0], intervals[1]),
-                (-1, slopes[-1], slopes[-2], intervals[-1], intervals[-2]),
-            ):
-                edge = ((2 * width + next_width) * first - width * second) / (
-                    width + next_width
-                )
-                edge = numpy.where(
-                    numpy.sign(edge) != numpy.sign(first), 0.0, edge
-                )
-                edge = numpy.where(
-                    (numpy.sign(first) != numpy.sign(second))
-                    & (abs(edge) > 3 * abs(first)),
-                    3 * first,
-                    edge,
-                )
-                derivatives[endpoint] = edge
-        interpolated = (
-            CubicHermiteSpline(
-                grid, scaled, derivatives, axis=0, extrapolate=False
-            )(target)
-            * amplitudes
+        interpolated = _sample_history_splines(
+            grid, samples, target, amplitudes
         )
         result.update(
             {
@@ -722,6 +885,7 @@ def _integrate_batched_rk4(
     histories = allocate_native_history(
         (mode_count, eta_values.size, states.shape[1]),
     )
+    _enable_native_history_mirror(histories)
     rk_stage_count = 0
     total_substep_count = 0
     maximum_substeps = 0
@@ -762,7 +926,7 @@ def _integrate_batched_rk4(
                 blend=0.0,
                 active=active[:, 0],
             )
-        histories[:, 0, :] = states
+        _write_native_history_rows(histories, 0, states[:, numpy.newaxis, :])
     else:
         start_interval, saved_stats = restored
         states = numpy.array(histories[:, start_interval, :], copy=True)
@@ -908,7 +1072,9 @@ def _integrate_batched_rk4(
                     blend=0.0,
                     active=record_active,
                 )
-            histories[:, step_index + 1, :] = states
+            _write_native_history_rows(
+                histories, step_index + 1, states[:, numpy.newaxis, :]
+            )
             retain_interval(step_index + 1)
             continue
         dt = float(eta_values[step_index + 1] - eta_values[step_index])
@@ -1067,7 +1233,9 @@ def _integrate_batched_rk4(
                 blend=0.0,
                 active=record_active,
             )
-        histories[:, step_index + 1, :] = states
+        _write_native_history_rows(
+            histories, step_index + 1, states[:, numpy.newaxis, :]
+        )
         retain_interval(step_index + 1)
     return (
         histories,
@@ -2475,8 +2643,14 @@ def _declared_momentum_grid_context(
     model_parameters: Mapping[str, float],
     physical_params: _CustomCMBPhysicalParameters,
     scale_factor: float | numpy.ndarray,
+    background_only: bool = False,
 ) -> dict[str, Any]:
-    """Return momentum-grid quadrature scalars for one runtime context."""
+    """Return q moments required by background or perturbation contexts.
+
+    Background closure requests only the exact density and present-day
+    normalization moments. ``background_only`` skips per-bin hierarchy
+    weights and pressure, momentum, and shear projections in that path.
+    """
 
     runtimes = _resolve_declared_momentum_grid_runtimes(
         perturbation_data,
@@ -2650,21 +2824,9 @@ def _declared_momentum_grid_context(
         epsilon = numpy.sqrt(
             numpy.square(runtime.points) + numpy.square(mass_term[..., None])
         )
-        q_velocity_ratio = runtime.points / epsilon
-        q_pressure_ratio = numpy.square(q_velocity_ratio) / 3.0
-        q_mass_fraction = mass_term[..., None] / epsilon
-        q_streaming_speed = numpy.asarray(q_velocity_ratio, dtype=float)
         density_weight_raw = density_weight_base * epsilon
-        pressure_weight_raw = pressure_weight_base / (3.0 * epsilon)
-        shear_weight_raw = pressure_weight_base / epsilon
         density_weights, background_density_moment = (
             _normalize_declared_momentum_weights(density_weight_raw)
-        )
-        pressure_weights, background_pressure_moment = (
-            _normalize_declared_momentum_weights(pressure_weight_raw)
-        )
-        shear_weights, background_shear_moment = (
-            _normalize_declared_momentum_weights(shear_weight_raw)
         )
         total_mass_eV = _declared_total_mass_eV(runtime)
         density_parameter = (runtime.phase_space or {}).get(
@@ -2690,6 +2852,52 @@ def _declared_momentum_grid_context(
             * numpy.power(scale_factor_array, -4.0)
             * background_density_moment
             / density_moment_today
+        )
+        massive = any(
+            getattr(
+                perturbation_data.hierarchy_families[family_name],
+                "physical_role",
+                "",
+            )
+            == "massive_neutrino"
+            for family_name in runtime.family_names
+        )
+        if background_only:
+            if massive:
+                available_neff = (
+                    float(model_parameters.get("num_massive_neutrinos", 1.0))
+                    * standard_neff
+                    / 3.0
+                )
+                context["massive_neutrino_effective_neff"] = min(
+                    float(physical_params.Neff), available_neff
+                )
+                context["massive_neutrino_density_today"] = (
+                    context.get("massive_neutrino_density_today", 0.0)
+                    + massive_omega0
+                )
+                context["massive_neutrino_rest_density_today"] = (
+                    context.get("massive_neutrino_rest_density_today", 0.0)
+                    + massive_omega0
+                    * mass_ratio_today
+                    * float(numpy.sum(density_weight_base))
+                    / density_moment_today
+                )
+                context["massive_neutrino_density_fraction"] = _context_value(
+                    density_fraction
+                )
+            continue
+        q_velocity_ratio = runtime.points / epsilon
+        q_pressure_ratio = numpy.square(q_velocity_ratio) / 3.0
+        q_mass_fraction = mass_term[..., None] / epsilon
+        q_streaming_speed = numpy.asarray(q_velocity_ratio, dtype=float)
+        pressure_weight_raw = pressure_weight_base / (3.0 * epsilon)
+        shear_weight_raw = pressure_weight_base / epsilon
+        pressure_weights, background_pressure_moment = (
+            _normalize_declared_momentum_weights(pressure_weight_raw)
+        )
+        shear_weights, background_shear_moment = (
+            _normalize_declared_momentum_weights(shear_weight_raw)
         )
         # The evolved dipole is v(q,a) * Psi_1.  Its metric moment therefore
         # uses q^4 f_0 / v, which remains finite as a bin becomes
@@ -2856,15 +3064,7 @@ def _declared_momentum_grid_context(
                 if q_shear_weight.ndim == 0
                 else q_shear_weight
             )
-        if any(
-            getattr(
-                perturbation_data.hierarchy_families[family_name],
-                "physical_role",
-                "",
-            )
-            == "massive_neutrino"
-            for family_name in runtime.family_names
-        ):
+        if massive:
             available_neff = (
                 float(model_parameters.get("num_massive_neutrinos", 1.0))
                 * standard_neff
@@ -3136,6 +3336,390 @@ def _tight_coupling_is_active(
         k_value=dynamical_rate,
         tight_coupling_ratio=tight_coupling_ratio,
     )
+
+
+class _BoundedScaledGraphContext(ScaledContext):
+    """Recompute evicted declared values within a bounded retained cache."""
+
+    def __init__(self, base, execution_plan, eta_grid, *, cache_bytes):
+        """Bind immutable graph inputs and a byte budget for computed rows."""
+
+        super().__init__(base, cache_base=False)
+        self.execution_plan = execution_plan
+        self.eta_grid = eta_grid
+        self.cache_limit = int(cache_bytes)
+        if self.cache_limit < 0:
+            raise ValueError("Scaled graph cache budget must be nonnegative")
+        self.cached_bytes = 0
+        self._recipes = {}
+        self._cached_sizes = OrderedDict()
+        self._resolving = set()
+
+    def __contains__(self, name):
+        """Recognize previously computed values after their eviction."""
+
+        if name in self._resolving:
+            return False
+        return super().__contains__(name) or name in self._recipes
+
+    def __getitem__(self, name):
+        """Recreate evicted values with an explicit dependency stack."""
+
+        if name in self._resolving:
+            raise KeyError(name)
+        if dict.__contains__(self, name):
+            if name in self._cached_sizes:
+                self._cached_sizes.move_to_end(name)
+            return super().__getitem__(name)
+        if name in self.base:
+            return super().__getitem__(name)
+        if name not in self._recipes:
+            raise KeyError(name)
+
+        stack = [(name, 0, {})]
+        active = {name}
+        while stack:
+            current, position, inputs = stack[-1]
+            step, derivative = self._recipes[current]
+            if derivative:
+                dependencies = [step.variable]
+                if self.eta_grid is None:
+                    dependencies.append(step.slot_name)
+                else:
+                    coordinate = str(
+                        step.wrt
+                        or self.execution_plan.runtime_spec.evolution_variable
+                    )
+                    if (
+                        coordinate
+                        not in _LEGACY_DECLARED_EVOLUTION_COORDINATES
+                    ):
+                        dependencies.append(coordinate)
+            else:
+                dependencies = list(step.dependencies)
+            dependencies = tuple(dict.fromkeys(dependencies))
+            if position < len(dependencies):
+                dependency = dependencies[position]
+                if dict.__contains__(self, dependency):
+                    if dependency in self._cached_sizes:
+                        self._cached_sizes.move_to_end(dependency)
+                    inputs[dependency] = ScaledArray.from_value(
+                        dict.__getitem__(self, dependency)
+                    )
+                elif dependency in self.base:
+                    inputs[dependency] = ScaledArray.from_value(
+                        self.base[dependency]
+                    )
+                elif dependency in active:
+                    raise ValueError(
+                        "Declared scaled graph contains a dependency cycle: "
+                        + str(dependency)
+                    )
+                elif dependency in self._recipes:
+                    active.add(dependency)
+                    stack.append((dependency, 0, {}))
+                    continue
+                else:
+                    raise KeyError(dependency)
+                stack[-1] = (current, position + 1, inputs)
+                continue
+
+            one_step = SimpleNamespace(
+                runtime_spec=self.execution_plan.runtime_spec,
+                derivative_steps=(step,) if derivative else (),
+                value_steps=() if derivative else (step,),
+            )
+            self._resolving.add(current)
+            try:
+                local = _resolve_scaled_graph_context(
+                    ScaledContext(ChainMap(inputs, self), cache_base=False),
+                    one_step,
+                    eta_grid=self.eta_grid,
+                    retained_names={current},
+                )
+                value = local[current]
+            finally:
+                self._resolving.remove(current)
+            self.bind_graph_step(step, value, derivative=derivative)
+            stack.pop()
+            active.remove(current)
+            if not stack:
+                return value
+            parent, parent_position, parent_inputs = stack[-1]
+            parent_inputs[current] = value
+            stack[-1] = (parent, parent_position + 1, parent_inputs)
+        raise KeyError(name)
+
+    def pop(self, name, default=None):
+        """Release a cached value while preserving its recomputation recipe."""
+
+        value = dict.pop(self, name, default)
+        self.cached_bytes -= self._cached_sizes.pop(name, 0)
+        return value
+
+    def bind_graph_step(self, step, value, *, derivative):
+        """Record one resolved step and cache its value when space permits."""
+
+        name = step.output_name
+        value = ScaledArray.from_value(value)
+        self._recipes[name] = (step, derivative)
+        self.pop(name, None)
+        mantissa = numpy.asarray(value.mantissa)
+        exponent = numpy.asarray(value.exponent)
+        size = int(mantissa.nbytes + exponent.nbytes)
+        if exponent.dtype.hasobject:
+            size += sum(sys.getsizeof(item) for item in exponent.flat)
+        while (
+            self._cached_sizes and self.cached_bytes + size > self.cache_limit
+        ):
+            self.pop(next(iter(self._cached_sizes)))
+        if size <= self.cache_limit:
+            dict.__setitem__(self, name, value)
+            self._cached_sizes[name] = size
+            self.cached_bytes += size
+
+
+class _NativeScaledContext(Mapping[str, numpy.ndarray]):
+    """Expose native float outputs lazily from a retained-exponent graph."""
+
+    def __init__(self, context, names, shape):
+        """Keep the physical grid and declared output inventory."""
+
+        self.context = context
+        self.names = tuple(dict.fromkeys(names))
+        self.name_set = frozenset(self.names)
+        self.shape = tuple(shape)
+
+    def __contains__(self, name):
+        """Check native shape without hiding graph dependency failures."""
+
+        if name not in self.name_set or name not in self.context:
+            return False
+        values = self.context[name]
+        if isinstance(values, ScaledArray):
+            values = values.mantissa
+        return numpy.shape(values) == self.shape
+
+    def __getitem__(self, name):
+        """Return a requested native history only at its output boundary."""
+
+        if name not in self.name_set or name not in self.context:
+            raise KeyError(name)
+        values = physical_array(self.context[name])
+        if values.shape != self.shape:
+            raise KeyError(name)
+        return numpy.array(values, copy=True)
+
+    def __iter__(self):
+        """Yield only symbols that resolve to histories on the native grid."""
+
+        for name in self.names:
+            if name in self.context:
+                values = self.context[name]
+                if isinstance(values, ScaledArray):
+                    values = values.mantissa
+                if numpy.shape(values) == self.shape:
+                    yield name
+
+    def __len__(self):
+        """Count native-grid histories without retaining their arrays."""
+
+        return sum(1 for _ in self)
+
+
+def _resolve_scaled_graph_context(
+    context: ScaledContext,
+    execution_plan: _DeclaredGraphExecutionPlan,
+    *,
+    eta_grid: numpy.ndarray | None,
+    allow_partial: bool = False,
+    required_names: set[str] | None = None,
+    retained_names: set[str] | None = None,
+) -> ScaledContext:
+    """Resolve every requested expression, releasing unneeded results."""
+
+    needed = None if required_names is None else set(required_names)
+    if needed is not None:
+        changed = True
+        while changed:
+            previous = len(needed)
+            for step in execution_plan.value_steps:
+                if (
+                    step.output_name in needed
+                    and step.output_name not in context
+                ):
+                    needed.update(step.dependencies)
+            for step in execution_plan.derivative_steps:
+                if (
+                    step.output_name in needed
+                    and step.output_name not in context
+                ):
+                    needed.add(step.variable)
+                    coordinate = str(
+                        step.wrt
+                        or execution_plan.runtime_spec.evolution_variable
+                    )
+                    if (
+                        coordinate
+                        not in _LEGACY_DECLARED_EVOLUTION_COORDINATES
+                    ):
+                        needed.add(coordinate)
+            changed = len(needed) != previous
+    pending_derivatives = [
+        step
+        for step in execution_plan.derivative_steps
+        if needed is None or step.output_name in needed
+    ]
+    pending_values = [
+        step
+        for step in execution_plan.value_steps
+        if needed is None or step.output_name in needed
+    ]
+    remaining_uses: dict[str, int] = {}
+    generated: set[str] = set()
+    completed: set[str] = set()
+
+    def derivative_dependencies(step):
+        """Include every symbol required by a derivative step."""
+
+        dependencies = {step.variable}
+        if eta_grid is None:
+            dependencies.add(step.slot_name)
+        else:
+            coordinate = str(
+                step.wrt or execution_plan.runtime_spec.evolution_variable
+            )
+            if coordinate not in _LEGACY_DECLARED_EVOLUTION_COORDINATES:
+                dependencies.add(coordinate)
+        return dependencies
+
+    if retained_names is not None:
+        for step in pending_derivatives:
+            for name in derivative_dependencies(step):
+                remaining_uses[name] = remaining_uses.get(name, 0) + 1
+        for step in pending_values:
+            for name in set(step.dependencies):
+                remaining_uses[name] = remaining_uses.get(name, 0) + 1
+
+    def complete_step(output_name, dependencies, produced):
+        """Release graph-owned values after their final declared consumer."""
+
+        if retained_names is None:
+            return
+        if produced:
+            generated.add(output_name)
+            completed.add(output_name)
+        for name in set(dependencies):
+            remaining_uses[name] -= 1
+            if (
+                remaining_uses[name] == 0
+                and name in generated
+                and name not in retained_names
+            ):
+                context.pop(name, None)
+                generated.remove(name)
+        if (
+            output_name in generated
+            and remaining_uses.get(output_name, 0) == 0
+            and output_name not in retained_names
+        ):
+            context.pop(output_name, None)
+            generated.remove(output_name)
+
+    while pending_derivatives or pending_values:
+        progress = False
+        remaining_derivatives = []
+        for step in pending_derivatives:
+            dependencies = derivative_dependencies(step)
+            if step.output_name in context or step.output_name in completed:
+                complete_step(step.output_name, dependencies, False)
+                continue
+            if step.variable not in context:
+                remaining_derivatives.append(step)
+                continue
+            if eta_grid is None:
+                if step.slot_name not in context:
+                    remaining_derivatives.append(step)
+                    continue
+                value = context[step.slot_name]
+                if isinstance(context, _BoundedScaledGraphContext):
+                    context.bind_graph_step(step, value, derivative=True)
+                else:
+                    context[step.output_name] = value
+                complete_step(step.output_name, dependencies, True)
+                progress = True
+                continue
+            coordinate = str(
+                step.wrt or execution_plan.runtime_spec.evolution_variable
+            )
+            if (
+                coordinate not in _LEGACY_DECLARED_EVOLUTION_COORDINATES
+                and coordinate not in context
+            ):
+                remaining_derivatives.append(step)
+                continue
+            value = ScaledArray.from_value(context[step.variable])
+            coordinate_rate = None
+            if coordinate not in _LEGACY_DECLARED_EVOLUTION_COORDINATES:
+                coordinate_history = numpy.asarray(
+                    context[coordinate].as_float(), dtype=float
+                )
+                if coordinate_history.ndim == 0:
+                    coordinate_history = numpy.full_like(
+                        eta_grid, float(coordinate_history), dtype=float
+                    )
+                if coordinate_history.shape != eta_grid.shape:
+                    raise ValueError(
+                        "Declared coordinate history must match the eta grid"
+                    )
+                coordinate_rate = _nonuniform_gradient(
+                    coordinate_history, eta_grid
+                )
+                if not numpy.all(numpy.isfinite(coordinate_rate)) or numpy.any(
+                    numpy.abs(coordinate_rate) <= 1.0e-12
+                ):
+                    raise ValueError("Declared coordinate history is singular")
+            for _ in range(int(step.order)):
+                value = scaled_gradient(value, eta_grid)
+                if coordinate_rate is not None:
+                    value = value / ScaledArray(coordinate_rate)
+            if isinstance(context, _BoundedScaledGraphContext):
+                context.bind_graph_step(step, value, derivative=True)
+            else:
+                context[step.output_name] = value
+            complete_step(step.output_name, dependencies, True)
+            progress = True
+        remaining_values = []
+        for step in pending_values:
+            if step.output_name in context or step.output_name in completed:
+                complete_step(step.output_name, step.dependencies, False)
+                continue
+            if any(name not in context for name in step.dependencies):
+                remaining_values.append(step)
+                continue
+            value = compile_scaled_expression(
+                str(step.compiled_expression.expression)
+            )(context)
+            if isinstance(context, _BoundedScaledGraphContext):
+                context.bind_graph_step(step, value, derivative=False)
+            else:
+                context[step.output_name] = value
+            complete_step(step.output_name, step.dependencies, True)
+            progress = True
+        if not progress:
+            if allow_partial:
+                return context
+            missing = sorted(
+                [step.output_name for step in remaining_derivatives]
+                + [step.output_name for step in remaining_values]
+            )
+            raise ValueError(
+                "Declared scaled context could not resolve: "
+                + ", ".join(missing)
+            )
+        pending_derivatives = remaining_derivatives
+        pending_values = remaining_values
+    return context
 
 
 def _resolve_declared_graph_context(
@@ -3623,63 +4207,115 @@ def _scalar_einstein_constraint_metrics(
 
     stable_shear_closure = False
     try:
-        acoustic_k_sq = numpy.asarray(context["acoustic_k_sq"], dtype=float)
-        gravity = numpy.asarray(
-            context["einstein_gravity_strength"],
-            dtype=float,
-        )
-        if residual_name == "einstein_energy_residual":
+        if isinstance(context, ScaledContext):
+            acoustic_k_sq = context["acoustic_k_sq"]
+            gravity = context["einstein_gravity_strength"]
+            if residual_name == "einstein_energy_residual":
+                scaled_terms = {
+                    "metric_laplacian": acoustic_k_sq * context["Phi"],
+                    "metric_expansion": (
+                        3.0
+                        * context["Hconf"]
+                        * context["metric_momentum_constraint"]
+                    ),
+                    "density_source": (
+                        1.5 * gravity * context["total_density_source"]
+                    ),
+                }
+            elif residual_name == "einstein_momentum_residual":
+                scaled_terms = {
+                    "metric_momentum": (
+                        acoustic_k_sq * context["metric_momentum_constraint"]
+                    ),
+                    "momentum_source": (
+                        -1.5 * gravity * context["total_momentum_source"]
+                    ),
+                }
+            else:
+                stable_shear_closure = {
+                    "metric_constraint_scale",
+                    "metric_shear_correction",
+                }.issubset(context)
+                metric_shear = (
+                    context["metric_constraint_scale"]
+                    * context["metric_shear_correction"]
+                    if stable_shear_closure
+                    else acoustic_k_sq * (context["Phi"] - context["Psi"])
+                )
+                scaled_terms = {
+                    "metric_shear": metric_shear,
+                    "shear_source": (
+                        -3.0 * gravity * context["total_shear_source"]
+                    ),
+                }
             term_values = {
-                "metric_laplacian": acoustic_k_sq
-                * numpy.asarray(context["Phi"], dtype=float),
-                "metric_expansion": 3.0
-                * numpy.asarray(context["Hconf"], dtype=float)
-                * numpy.asarray(
-                    context["metric_momentum_constraint"],
-                    dtype=float,
-                ),
-                "density_source": 1.5
-                * gravity
-                * numpy.asarray(context["total_density_source"], dtype=float),
-            }
-        elif residual_name == "einstein_momentum_residual":
-            term_values = {
-                "metric_momentum": acoustic_k_sq
-                * numpy.asarray(
-                    context["metric_momentum_constraint"],
-                    dtype=float,
-                ),
-                "momentum_source": -1.5
-                * gravity
-                * numpy.asarray(
-                    context["total_momentum_source"],
-                    dtype=float,
-                ),
+                name: physical_array(value)
+                for name, value in scaled_terms.items()
             }
         else:
-            stable_shear_closure = {
-                "metric_constraint_scale",
-                "metric_shear_correction",
-            }.issubset(context)
-            if stable_shear_closure:
-                metric_shear = numpy.asarray(
-                    context["metric_constraint_scale"],
-                    dtype=float,
-                ) * numpy.asarray(
-                    context["metric_shear_correction"],
-                    dtype=float,
-                )
+            acoustic_k_sq = numpy.asarray(
+                context["acoustic_k_sq"], dtype=float
+            )
+            gravity = numpy.asarray(
+                context["einstein_gravity_strength"],
+                dtype=float,
+            )
+            if residual_name == "einstein_energy_residual":
+                term_values = {
+                    "metric_laplacian": acoustic_k_sq
+                    * numpy.asarray(context["Phi"], dtype=float),
+                    "metric_expansion": 3.0
+                    * numpy.asarray(context["Hconf"], dtype=float)
+                    * numpy.asarray(
+                        context["metric_momentum_constraint"],
+                        dtype=float,
+                    ),
+                    "density_source": 1.5
+                    * gravity
+                    * numpy.asarray(
+                        context["total_density_source"], dtype=float
+                    ),
+                }
+            elif residual_name == "einstein_momentum_residual":
+                term_values = {
+                    "metric_momentum": acoustic_k_sq
+                    * numpy.asarray(
+                        context["metric_momentum_constraint"],
+                        dtype=float,
+                    ),
+                    "momentum_source": -1.5
+                    * gravity
+                    * numpy.asarray(
+                        context["total_momentum_source"],
+                        dtype=float,
+                    ),
+                }
             else:
-                metric_shear = acoustic_k_sq * (
-                    numpy.asarray(context["Phi"], dtype=float)
-                    - numpy.asarray(context["Psi"], dtype=float)
-                )
-            term_values = {
-                "metric_shear": metric_shear,
-                "shear_source": -3.0
-                * gravity
-                * numpy.asarray(context["total_shear_source"], dtype=float),
-            }
+                stable_shear_closure = {
+                    "metric_constraint_scale",
+                    "metric_shear_correction",
+                }.issubset(context)
+                if stable_shear_closure:
+                    metric_shear = numpy.asarray(
+                        context["metric_constraint_scale"],
+                        dtype=float,
+                    ) * numpy.asarray(
+                        context["metric_shear_correction"],
+                        dtype=float,
+                    )
+                else:
+                    metric_shear = acoustic_k_sq * (
+                        numpy.asarray(context["Phi"], dtype=float)
+                        - numpy.asarray(context["Psi"], dtype=float)
+                    )
+                term_values = {
+                    "metric_shear": metric_shear,
+                    "shear_source": -3.0
+                    * gravity
+                    * numpy.asarray(
+                        context["total_shear_source"], dtype=float
+                    ),
+                }
     except KeyError as error:
         # A hand-authored diagnostic can still be validated with its declared
         # residual alone.  Generated scalar contracts have a complete source
@@ -3696,7 +4332,7 @@ def _scalar_einstein_constraint_metrics(
                     "missing_term": missing_name,
                 },
             ) from error
-        residual_values = numpy.asarray(context[residual_name], dtype=float)
+        residual_values = physical_array(context[residual_name])
         scale = numpy.maximum(
             numpy.abs(residual_values),
             numpy.finfo(float).tiny,
@@ -3709,7 +4345,7 @@ def _scalar_einstein_constraint_metrics(
             "normalization_source": "residual_magnitude_fallback",
         }
 
-    residual_values = numpy.asarray(context[residual_name], dtype=float)
+    residual_values = physical_array(context[residual_name])
     arrays = numpy.broadcast_arrays(residual_values, *term_values.values())
     residual_values = arrays[0]
     term_values = {

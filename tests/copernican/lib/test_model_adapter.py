@@ -1536,7 +1536,7 @@ class DeclaredLCDMModelTestCase(unittest.TestCase):
                     "required_spectra"
                 ]
             ),
-            ("TT", "TE", "EE", "PP"),
+            ("TT", "TE", "EE", "BB", "PP", "TP", "EP"),
         )
 
     def test_planck_reference_separates_cdm_and_massive_neutrinos(

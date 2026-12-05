@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import unittest
+import weakref
+from unittest import mock
 
 import numpy
 
@@ -33,6 +35,232 @@ from copernican.lib.likelihoods.cmb.runtime.adaptive import (
 
 class AdaptiveControlsTestCase(unittest.TestCase):
     """Validate physical grid refinement and convergence failure behavior."""
+
+    def test_history_convergence_preserves_dense_and_anchor_metrics(self):
+        """Keep reported metrics for distinct states and physical anchors."""
+
+        coarse_eta = numpy.array([0.0, 1.0, 2.0])
+        fine_eta = numpy.array([0.0, 0.5, 1.0, 1.5, 2.0])
+        coarse = {
+            "wave": numpy.array([-1.0, 0.0, 1.0]),
+            "tiny": numpy.array([0.0, 0.125, 0.0]),
+        }
+        fine = {
+            "wave": numpy.array([-1.0, -0.25, 0.25, 0.625, 1.0]),
+            "tiny": numpy.array([0.0, 0.125, 0.25, 0.0625, 0.0]),
+        }
+        expected = {
+            "local": HistoryConvergence(
+                absolute_error=0.25,
+                relative_error=2.0,
+                anchor_absolute_errors={
+                    "start": 0.0,
+                    "physical": 0.25,
+                    "end": 0.0,
+                },
+                anchor_relative_errors={
+                    "start": 0.0,
+                    "physical": 1.0,
+                    "end": 0.0,
+                },
+                sample_count=11,
+                converged=False,
+                local_relative_error=2.0,
+                worst_history="wave",
+                worst_eta=0.875,
+                worst_absolute_error=0.25,
+                worst_normalization_scale=0.125,
+            ),
+            "history_amplitude": HistoryConvergence(
+                absolute_error=0.25,
+                relative_error=0.5,
+                anchor_absolute_errors={
+                    "start": 0.0,
+                    "physical": 0.25,
+                    "end": 0.0,
+                },
+                anchor_relative_errors={
+                    "start": 0.0,
+                    "physical": 0.375,
+                    "end": 0.0,
+                },
+                sample_count=11,
+                converged=False,
+                local_relative_error=2.0,
+                worst_history="tiny",
+                worst_eta=1.0,
+                worst_absolute_error=0.125,
+                worst_normalization_scale=0.25,
+            ),
+        }
+        for normalization, expected_result in expected.items():
+            with self.subTest(normalization=normalization):
+                actual = estimate_history_convergence(
+                    coarse_eta,
+                    coarse,
+                    fine_eta,
+                    fine,
+                    relative_tolerance=0.01,
+                    absolute_tolerance=1e-12,
+                    feature_eta={"start": 0.0, "physical": 0.75, "end": 2.0},
+                    relative_scale=normalization,
+                )
+                self.assertEqual(actual, expected_result)
+
+    def test_history_convergence_releases_dense_samples_before_anchors(self):
+        """Anchor evaluation does not retain dense samples for every state."""
+
+        coarse_eta = numpy.linspace(0.0, 1.0, 17)
+        fine_eta = numpy.linspace(0.0, 1.0, 33)
+        coarse = {
+            f"state_{index}": numpy.sin(coarse_eta * (index + 1))
+            for index in range(6)
+        }
+        fine = {
+            f"state_{index}": numpy.sin(fine_eta * (index + 1))
+            for index in range(6)
+        }
+        original_interp = numpy.interp
+        for normalization in ("local", "history_amplitude"):
+            dense_refs = []
+            live_at_anchors = []
+
+            def observe_interp(coordinates, grid, values, *args, **kwargs):
+                """Track output lifetime without retaining sampled arrays."""
+
+                if numpy.ndim(coordinates) == 0:
+                    live_at_anchors.append(
+                        sum(ref() is not None for ref in dense_refs)
+                    )
+                result = original_interp(
+                    coordinates, grid, values, *args, **kwargs
+                )
+                if numpy.ndim(coordinates) != 0:
+                    dense_refs.append(weakref.ref(result))
+                return result
+
+            with self.subTest(normalization=normalization):
+                with mock.patch.object(
+                    numpy, "interp", side_effect=observe_interp
+                ):
+                    estimate_history_convergence(
+                        coarse_eta,
+                        coarse,
+                        fine_eta,
+                        fine,
+                        relative_tolerance=0.01,
+                        absolute_tolerance=1e-12,
+                        feature_eta={"start": 0.0, "peak": 0.4, "end": 1.0},
+                        relative_scale=normalization,
+                    )
+                self.assertEqual(len(dense_refs), 2 * len(coarse))
+                self.assertTrue(live_at_anchors)
+                self.assertLessEqual(max(live_at_anchors), 2)
+
+    def test_strided_history_anchors_match_full_grid_interpolation(self):
+        """Use exact neighboring nodes for every physical anchor."""
+
+        coarse_eta = numpy.array([-4.0, -3.9, -1.0, 0.0, 1.0, 6.0])
+        fine_eta = numpy.array([-4.0, -3.1, -0.5, 0.0, 2.0, 4.0, 6.0])
+        coarse_owner = numpy.zeros((coarse_eta.size, 16))
+        fine_owner = numpy.zeros((fine_eta.size, 16))
+        coarse = coarse_owner[:, 3]
+        fine = fine_owner[:, 3]
+        coarse[:] = [-3.0, -1.0, 0.0, 0.5, 0.0, 2.0]
+        fine[:] = [-3.0, -1.25, 0.1, 0.75, -0.25, 1.0, 2.0]
+        anchors = {
+            "start": -4.0,
+            "fine_node": -3.1,
+            "coarse_node": -1.0,
+            "shared_node": 0.0,
+            "near_end": numpy.nextafter(6.0, -numpy.inf),
+            "end": 6.0,
+        }
+        original_interp = numpy.interp
+        common = numpy.unique(
+            numpy.concatenate((coarse_eta, fine_eta, list(anchors.values())))
+        )
+        samples = numpy.unique(
+            numpy.concatenate((common, 0.5 * (common[:-1] + common[1:])))
+        )
+        scale = max(
+            float(
+                numpy.max(
+                    numpy.abs(original_interp(samples, coarse_eta, coarse))
+                )
+            ),
+            float(
+                numpy.max(numpy.abs(original_interp(samples, fine_eta, fine)))
+            ),
+            1e-12,
+        )
+        for normalization in ("local", "history_amplitude"):
+            scalar_calls = []
+
+            def observe_interp(coordinate, grid, values, *args, **kwargs):
+                result = original_interp(
+                    coordinate, grid, values, *args, **kwargs
+                )
+                if numpy.ndim(coordinate) == 0:
+                    source_grid, source_values = (
+                        (coarse_eta, coarse)
+                        if len(scalar_calls) % 2 == 0
+                        else (fine_eta, fine)
+                    )
+                    expected = original_interp(
+                        coordinate, source_grid, source_values
+                    )
+                    self.assertEqual(len(grid), 2)
+                    self.assertEqual(
+                        float(result).hex(), float(expected).hex()
+                    )
+                    scalar_calls.append(float(result))
+                return result
+
+            with self.subTest(normalization=normalization):
+                with mock.patch.object(
+                    numpy, "interp", side_effect=observe_interp
+                ):
+                    actual = estimate_history_convergence(
+                        coarse_eta,
+                        {"wave": coarse},
+                        fine_eta,
+                        {"wave": fine},
+                        relative_tolerance=0.01,
+                        absolute_tolerance=1e-12,
+                        feature_eta=anchors,
+                        relative_scale=normalization,
+                    )
+                self.assertEqual(len(scalar_calls), 2 * len(anchors))
+                for name, coordinate in anchors.items():
+                    coarse_value = float(
+                        original_interp(coordinate, coarse_eta, coarse)
+                    )
+                    fine_value = float(
+                        original_interp(coordinate, fine_eta, fine)
+                    )
+                    difference = abs(fine_value - coarse_value)
+                    denominator = (
+                        scale
+                        if normalization == "history_amplitude"
+                        else max(
+                            abs(coarse_value),
+                            abs(fine_value),
+                            scale * 1e-8,
+                            1e-12,
+                        )
+                    )
+                    self.assertEqual(
+                        actual.anchor_absolute_errors[name], difference
+                    )
+                    self.assertEqual(
+                        actual.anchor_relative_errors[name],
+                        (
+                            difference / denominator
+                            if difference > 1e-12
+                            else 0.0
+                        ),
+                    )
 
     def test_informative_selection_progresses_across_unsplittable_gaps(self):
         """A large logarithmic gap between adjacent nodes cannot be split."""
@@ -122,6 +350,370 @@ class AdaptiveControlsTestCase(unittest.TestCase):
                 profiles=profiles,
                 scales=scales,
                 relative_tolerance=0.002,
+            )
+
+    def test_normalized_history_convergence_matches_physical_histories(self):
+        """Preserve dense samples, anchors and both norms with mixed scales."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        coarse_eta = numpy.array([0.0, 0.4, 1.0])
+        fine_eta = numpy.array([0.0, 0.2, 0.4, 0.7, 1.0])
+        coarse = {"x": numpy.array([-1.0, 0.5, 2.0])}
+        fine = {"x": numpy.array([-1.0, -0.1, 0.6, 1.2, 2.0])}
+        normalized_coarse = NormalizedHistories(
+            {"x": coarse["x"] / 2.0}, [2.0]
+        )
+        normalized_fine = NormalizedHistories({"x": fine["x"] * 4.0}, [0.25])
+        for norm in ("local", "history_amplitude"):
+            with self.subTest(norm=norm):
+                options = dict(
+                    relative_tolerance=0.03,
+                    absolute_tolerance=1e-12,
+                    relative_scale=norm,
+                    feature_eta={"start": 0.0, "middle": 0.35, "end": 1.0},
+                )
+                reference = estimate_history_convergence(
+                    coarse_eta, coarse, fine_eta, fine, **options
+                )
+                for left, right in (
+                    (normalized_coarse, fine),
+                    (coarse, normalized_fine),
+                    (normalized_coarse, normalized_fine),
+                ):
+                    result = estimate_history_convergence(
+                        coarse_eta, left, fine_eta, right, **options
+                    )
+                    self.assertEqual(result.converged, reference.converged)
+                    self.assertEqual(
+                        result.worst_history, reference.worst_history
+                    )
+                    self.assertEqual(
+                        result.sample_count, reference.sample_count
+                    )
+                    self.assertAlmostEqual(
+                        result.relative_error,
+                        reference.relative_error,
+                        places=14,
+                    )
+                    self.assertAlmostEqual(
+                        result.absolute_error,
+                        reference.absolute_error,
+                        places=14,
+                    )
+                    self.assertAlmostEqual(
+                        result.local_relative_error,
+                        reference.local_relative_error,
+                        places=14,
+                    )
+                    self.assertAlmostEqual(
+                        result.worst_eta, reference.worst_eta, places=14
+                    )
+                    for anchor in options["feature_eta"]:
+                        self.assertAlmostEqual(
+                            result.anchor_absolute_errors[anchor],
+                            reference.anchor_absolute_errors[anchor],
+                            places=14,
+                        )
+                        self.assertAlmostEqual(
+                            result.anchor_relative_errors[anchor],
+                            reference.anchor_relative_errors[anchor],
+                            places=14,
+                        )
+
+    def test_normalized_convergence_reuses_grid_searches_across_states(self):
+        """The number of physical-grid searches must not grow with states."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        coarse_eta = numpy.linspace(0.0, 1.0, 17)
+        fine_eta = numpy.linspace(0.0, 1.0, 33)
+
+        def compare(state_count):
+            coarse = NormalizedHistories(
+                {
+                    f"x{index}": numpy.sin(coarse_eta)
+                    for index in range(state_count)
+                },
+                numpy.full(state_count, 1.0e-100),
+            )
+            fine = NormalizedHistories(
+                {
+                    f"x{index}": numpy.sin(fine_eta)
+                    for index in range(state_count)
+                },
+                numpy.full(state_count, 1.0e-100),
+            )
+            with mock.patch.object(
+                numpy, "searchsorted", wraps=numpy.searchsorted
+            ) as searches:
+                result = estimate_history_convergence(
+                    coarse_eta,
+                    coarse,
+                    fine_eta,
+                    fine,
+                    relative_tolerance=0.01,
+                    absolute_tolerance=1.0e-110,
+                    relative_scale="history_amplitude",
+                )
+            self.assertTrue(result.converged)
+            return searches.call_count
+
+        self.assertLessEqual(compare(64), compare(1))
+
+    def test_normalized_history_convergence_detects_rounded_subnormals(self):
+        """A rounded raw comparison must not hide an over-tolerance error."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        tiny = numpy.nextafter(0.0, 1.0)
+        grid = numpy.array([0.0, 1.0, 2.0])
+        coarse = NormalizedHistories({"x": [1.49, 1.49, 1.49]}, [tiny])
+        fine = NormalizedHistories({"x": [-0.49, -0.49, -0.49]}, [tiny])
+        result = estimate_history_convergence(
+            grid,
+            coarse,
+            grid,
+            fine,
+            relative_tolerance=0.1,
+            absolute_tolerance=tiny,
+            relative_scale="history_amplitude",
+        )
+        rounded = estimate_history_convergence(
+            grid,
+            {"x": coarse["x"].as_float()},
+            grid,
+            {"x": fine["x"].as_float()},
+            relative_tolerance=0.1,
+            absolute_tolerance=tiny,
+            relative_scale="history_amplitude",
+        )
+        self.assertTrue(rounded.converged)
+        self.assertFalse(result.converged)
+        self.assertGreater(result.relative_error, 1.0)
+        self.assertEqual(result.worst_history, "x")
+        self.assertGreater(result.anchor_relative_errors["early"], 1.0)
+
+        below_coarse = NormalizedHistories({"x": [0.25] * 3}, [tiny])
+        below_fine = NormalizedHistories({"x": [0.5] * 3}, [tiny])
+        below = estimate_history_convergence(
+            grid,
+            below_coarse,
+            grid,
+            below_fine,
+            relative_tolerance=0.1,
+            absolute_tolerance=0.0,
+            relative_scale="history_amplitude",
+        )
+        self.assertEqual(below.absolute_error, 0.0)
+        self.assertAlmostEqual(below.relative_error, 0.5)
+        self.assertFalse(below.converged)
+
+    def test_normalized_convergence_matches_exact_subnormal_oracle(self):
+        """Use rational interpolation to check tiny dense-grid errors."""
+
+        from fractions import Fraction
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        tiny = numpy.nextafter(0.0, 1.0)
+        coarse_grid = numpy.array([0.0, 0.5, 1.0])
+        fine_grid = numpy.array([0.0, 0.25, 0.75, 1.0])
+        coarse_values = numpy.array([0.25, 1.0, -0.5])
+        fine_values = numpy.array([-0.5, 0.125, 0.75, 0.5])
+        coarse = NormalizedHistories({"x": coarse_values}, [tiny])
+        fine = NormalizedHistories({"x": fine_values}, [2.0 * tiny])
+        anchor_eta = {"early": 0.25, "recombination": 0.5, "late": 0.75}
+
+        def fractions(values):
+            return [Fraction.from_float(float(value)) for value in values]
+
+        coarse_nodes = fractions(coarse_grid)
+        fine_nodes = fractions(fine_grid)
+        tiny_fraction = Fraction.from_float(float(tiny))
+        coarse_exact = [
+            value * tiny_fraction for value in fractions(coarse_values)
+        ]
+        fine_exact = [
+            value * 2 * tiny_fraction for value in fractions(fine_values)
+        ]
+        anchors = {
+            name: Fraction.from_float(value)
+            for name, value in anchor_eta.items()
+        }
+        common = sorted(
+            set(coarse_nodes + fine_nodes + list(anchors.values()))
+        )
+        dense = sorted(
+            set(
+                common
+                + [
+                    (left + right) / 2
+                    for left, right in zip(common, common[1:])
+                ]
+            )
+        )
+
+        def interpolate(nodes, values, coordinate):
+            index = min(
+                next(
+                    (
+                        i
+                        for i in range(len(nodes) - 1)
+                        if coordinate <= nodes[i + 1]
+                    ),
+                    len(nodes) - 2,
+                ),
+                len(nodes) - 2,
+            )
+            fraction = (coordinate - nodes[index]) / (
+                nodes[index + 1] - nodes[index]
+            )
+            return (
+                values[index] + (values[index + 1] - values[index]) * fraction
+            )
+
+        coarse_samples = [
+            interpolate(coarse_nodes, coarse_exact, point) for point in dense
+        ]
+        fine_samples = [
+            interpolate(fine_nodes, fine_exact, point) for point in dense
+        ]
+        amplitude = max(abs(value) for value in coarse_samples + fine_samples)
+        local_floor = amplitude * Fraction.from_float(1.0e-8)
+        differences = [
+            abs(coarse_value - fine_value)
+            for coarse_value, fine_value in zip(coarse_samples, fine_samples)
+        ]
+        local = [
+            difference / max(abs(coarse_value), abs(fine_value), local_floor)
+            for difference, coarse_value, fine_value in zip(
+                differences, coarse_samples, fine_samples
+            )
+        ]
+        for mode in ("local", "history_amplitude"):
+            with self.subTest(mode=mode):
+                result = estimate_history_convergence(
+                    coarse_grid,
+                    coarse,
+                    fine_grid,
+                    fine,
+                    relative_tolerance=0.1,
+                    absolute_tolerance=0.0,
+                    relative_scale=mode,
+                    feature_eta=anchor_eta,
+                )
+                ratios = (
+                    local
+                    if mode == "local"
+                    else [d / amplitude for d in differences]
+                )
+                peak = max(range(len(dense)), key=lambda index: ratios[index])
+                self.assertAlmostEqual(
+                    result.relative_error, float(ratios[peak]), places=14
+                )
+                self.assertAlmostEqual(
+                    result.local_relative_error, float(max(local)), places=14
+                )
+                self.assertEqual(result.worst_eta, float(dense[peak]))
+                self.assertEqual(result.sample_count, len(dense))
+                self.assertFalse(result.converged)
+                for name, coordinate in anchors.items():
+                    index = dense.index(coordinate)
+                    self.assertAlmostEqual(
+                        result.anchor_relative_errors[name],
+                        float(ratios[index]),
+                        places=14,
+                    )
+
+    def test_normalized_convergence_preserves_threshold_and_zero_cases(self):
+        """Keep decisions exact around the reported relative-error limit."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        tiny = numpy.nextafter(0.0, 1.0)
+        grid = numpy.array([0.0, 1.0, 2.0])
+        coarse = NormalizedHistories(
+            {"tiny": [0.75] * 3, "zero": [0.0] * 3}, [tiny, 1.0]
+        )
+        fine = NormalizedHistories(
+            {"tiny": [0.5] * 3, "zero": [0.0] * 3}, [tiny, 1.0]
+        )
+        options = dict(absolute_tolerance=0.0, relative_scale="local")
+        measured = estimate_history_convergence(
+            grid, coarse, grid, fine, relative_tolerance=0.0, **options
+        )
+        self.assertAlmostEqual(measured.relative_error, 1.0 / 3.0)
+        for tolerance, expected in (
+            (numpy.nextafter(measured.relative_error, 0.0), False),
+            (measured.relative_error, True),
+            (numpy.nextafter(measured.relative_error, 1.0), True),
+        ):
+            with self.subTest(tolerance=tolerance):
+                result = estimate_history_convergence(
+                    grid,
+                    coarse,
+                    grid,
+                    fine,
+                    relative_tolerance=tolerance,
+                    **options,
+                )
+                self.assertEqual(result.converged, expected)
+                self.assertEqual(
+                    result.relative_error, measured.relative_error
+                )
+
+    def test_normalized_history_convergence_interpolates_before_rounding(self):
+        """An amplified fractional endpoint survives between-grid sampling."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        tiny = numpy.nextafter(0.0, 1.0)
+        coarse_grid = numpy.array([0.0, 1.0])
+        fine_grid = numpy.array([0.0, 0.5, 1.0])
+        coarse = NormalizedHistories({"x": [0.0, tiny]}, [1e300])
+        endpoint = tiny * 1e300
+        fine = {"x": [0.0, endpoint / 2.0, endpoint]}
+        result = estimate_history_convergence(
+            coarse_grid,
+            coarse,
+            fine_grid,
+            fine,
+            relative_tolerance=1e-8,
+            absolute_tolerance=1e-35,
+            relative_scale="history_amplitude",
+            feature_eta={"midpoint": 0.5},
+        )
+        self.assertTrue(result.converged)
+        self.assertLess(result.anchor_absolute_errors["midpoint"], 1e-35)
+
+    def test_normalized_history_convergence_checks_column_shape(self):
+        """A mixed comparison still requires the declared physical grid."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            estimate_history_convergence(
+                numpy.array([0.0, 1.0, 2.0]),
+                NormalizedHistories({"x": [1.0, 2.0]}, [1.0]),
+                numpy.array([0.0, 1.0, 2.0]),
+                {"x": [1.0, 1.0, 1.0]},
+                relative_tolerance=0.1,
+                absolute_tolerance=1e-12,
             )
 
     def test_amplitude_norm_handles_zeros_without_hiding_tiny_state_errors(

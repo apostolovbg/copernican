@@ -10,6 +10,11 @@ from ....perturbation_contract import _evaluate_compiled_expression_noerr
 from ..errors import ConstraintViolationError, NonFiniteEvolutionError
 from .background import _coerce_numeric_scalar
 from .evolution import _scalar_einstein_constraint_metrics
+from .scaled_arithmetic import (
+    ScaledContext,
+    compile_scaled_expression,
+    physical_array,
+)
 
 _SCALAR_CONSTRAINT_RESIDUALS = (
     "einstein_energy_residual",
@@ -96,17 +101,27 @@ def _validate_declared_conservation_rules(
             ):
                 visiting.discard(dependency_name)
                 return False
-        local_context[dependency_name] = _evaluate_compiled_expression_noerr(
-            compiled_expression,
-            local_context,
-        )
+        if isinstance(local_context, ScaledContext):
+            value = compile_scaled_expression(
+                str(compiled_expression.expression)
+            )(local_context)
+        else:
+            value = _evaluate_compiled_expression_noerr(
+                compiled_expression,
+                local_context,
+            )
+        local_context[dependency_name] = value
         visiting.discard(dependency_name)
         return True
 
     rule_entries = getattr(perturbation_data, "conservation_rules", {}) or {}
     if not rule_entries:
         return
-    resolved_context = dict(context)
+    resolved_context = (
+        ScaledContext(context, cache_base=False)
+        if isinstance(context, ScaledContext)
+        else dict(context)
+    )
     selected_rule_names = (
         None if rule_names is None else {str(name) for name in rule_names}
     )
@@ -131,13 +146,16 @@ def _validate_declared_conservation_rules(
                     local_context=resolved_context,
                     visiting=set(),
                 )
-            residual = numpy.asarray(
-                _evaluate_compiled_expression_noerr(
+            if isinstance(resolved_context, ScaledContext):
+                value = compile_scaled_expression(
+                    str(rule_entry.compiled_expression.expression)
+                )(resolved_context)
+            else:
+                value = _evaluate_compiled_expression_noerr(
                     rule_entry.compiled_expression,
                     resolved_context,
-                ),
-                dtype=float,
-            )
+                )
+            residual = physical_array(value)
             if not numpy.all(numpy.isfinite(residual)):
                 raise ValueError(
                     "Declared conservation rule produced non-finite values: "
@@ -166,7 +184,7 @@ def _scalar_constraint_physical_regime(
     grid_fraction = float((eta_values[index] - eta_values[0]) / eta_span)
     visibility = context.get("visibility")
     if visibility is not None:
-        visibility_values = numpy.asarray(visibility, dtype=float)
+        visibility_values = physical_array(visibility)
         if visibility_values.shape == eta_values.shape:
             visibility_peak = float(
                 numpy.max(numpy.abs(visibility_values), initial=0.0)
@@ -179,7 +197,7 @@ def _scalar_constraint_physical_regime(
                 return "recombination", grid_fraction
     scale_factor = context.get("a")
     if scale_factor is not None:
-        scale_values = numpy.asarray(scale_factor, dtype=float)
+        scale_values = physical_array(scale_factor)
         if scale_values.shape == eta_values.shape:
             value = float(scale_values[index])
             if numpy.isfinite(value) and value <= 3.0e-4:

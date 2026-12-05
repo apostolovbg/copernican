@@ -143,7 +143,9 @@ def _solve_declared_fast_collision_target(
     if solver_cache is not None:
         cached_solver = solver_cache.get(cache_key)
     if cached_solver is None:
-        singular_values = numpy.linalg.svd(operator, compute_uv=False)
+        left_vectors, singular_values, right_vectors_transposed = (
+            numpy.linalg.svd(operator)
+        )
         scale = max(float(numpy.max(singular_values, initial=0.0)), 1.0)
         tolerance = max(operator.shape) * numpy.finfo(float).eps * scale
         rank = int(numpy.count_nonzero(singular_values > tolerance))
@@ -153,16 +155,24 @@ def _solve_declared_fast_collision_target(
                 numpy.linalg.inv(operator),
             )
         else:
-            left_vectors, _, right_vectors_transposed = numpy.linalg.svd(
-                operator
-            )
             left_null = left_vectors[:, rank:]
             right_null = right_vectors_transposed[rank:, :].T
-            projected_inverse = numpy.linalg.pinv(
-                operator,
-                rcond=tolerance,
-            )
+            # Use exactly the singular values accepted by the rank test.
+            projected_inverse = (
+                right_vectors_transposed[:rank, :].T / singular_values[:rank]
+            ) @ left_vectors[:, :rank].T
             invariant_map = left_null.T @ right_null
+            invariant_tolerance = 32.0 * numpy.finfo(float).eps
+            if (
+                numpy.linalg.matrix_rank(
+                    invariant_map, tol=invariant_tolerance
+                )
+                < invariant_map.shape[0]
+            ):
+                raise ValueError(
+                    "Declared fast collision operator has non-semisimple "
+                    "conserved modes"
+                )
             invariant_solver = numpy.linalg.pinv(invariant_map)
             cached_solver = (
                 "rank_deficient",
@@ -180,7 +190,11 @@ def _solve_declared_fast_collision_target(
     _, left_null, right_null, projected_inverse, invariant_solver = (
         cached_solver
     )
-    projected_source = source - left_null @ (left_null.T @ source)
+    # Remove the slow forcing along the right null while retaining the
+    # invariants defined by the left null. The two need not be parallel.
+    projected_source = source - right_null @ (
+        invariant_solver @ (left_null.T @ source)
+    )
     particular = projected_inverse @ (
         -projected_source / float(collision_rate)
     )
@@ -296,14 +310,15 @@ def _solve_two_state_collision_block(
     operator_norm_sq = float(numpy.sum(operator * operator))
     if min(left_norm_sq, right_norm_sq, operator_norm_sq) <= 0.0:
         return current.copy()
-    projected_source = source - left_null * (
-        float(left_null @ source) / left_norm_sq
+    invariant_map = float(left_null @ right_null)
+    invariant_scale = math.sqrt(left_norm_sq) * math.sqrt(right_norm_sq)
+    if abs(invariant_map) <= 32.0 * numpy.finfo(float).eps * invariant_scale:
+        return None
+    projected_source = source - right_null * (
+        float(left_null @ source) / invariant_map
     )
     particular = operator.T @ (-projected_source / float(collision_rate))
     particular /= operator_norm_sq
-    invariant_map = float(left_null @ right_null)
-    if abs(invariant_map) <= tolerance:
-        return particular
     coefficient = float(left_null @ (current - particular)) / invariant_map
     return particular + right_null * coefficient
 
@@ -468,37 +483,42 @@ def _solve_batched_two_state_collision_block(
             )
         )
         result[rank_one & row_zero] = currents[rank_one & row_zero]
-        if numpy.any(safe):
-            projected_source = (
-                sources
-                - left_null
-                * (
-                    numpy.einsum("ni,ni->n", left_null, sources)
-                    / numpy.maximum(left_norm_sq, numpy.finfo(float).tiny)
-                )[:, numpy.newaxis]
-            )
-            particular = numpy.einsum(
-                "nji,nj->ni",
-                operators,
-                -projected_source / collision_rates[:, numpy.newaxis],
-            ) / numpy.maximum(
-                operator_norm_sq[:, numpy.newaxis], numpy.finfo(float).tiny
-            )
-            invariant_map = numpy.einsum("ni,ni->n", left_null, right_null)
-            nonzero_invariant = safe & (numpy.abs(invariant_map) > tolerance)
-            result[safe] = particular[safe]
-            if numpy.any(nonzero_invariant):
-                coefficient = (
-                    numpy.einsum("ni,ni->n", left_null, currents - particular)
-                    / invariant_map
-                )
-                result[nonzero_invariant] = (
-                    particular[nonzero_invariant]
-                    + right_null[nonzero_invariant]
-                    * coefficient[nonzero_invariant, numpy.newaxis]
-                )
         if numpy.any(rank_one & ~row_zero & ~safe):
             return None
+        if numpy.any(safe):
+            invariant_map = numpy.einsum("ni,ni->n", left_null, right_null)
+            invariant_scale = numpy.sqrt(left_norm_sq) * numpy.sqrt(
+                right_norm_sq
+            )
+            nonzero_invariant = safe & (
+                numpy.abs(invariant_map)
+                > 32.0 * numpy.finfo(float).eps * invariant_scale
+            )
+            if numpy.any(safe & ~nonzero_invariant):
+                return None
+            rows = numpy.flatnonzero(nonzero_invariant)
+            slow_coefficients = (
+                numpy.einsum("ni,ni->n", left_null[rows], sources[rows])
+                / invariant_map[rows]
+            )
+            projected_source = (
+                sources[rows] - right_null[rows] * slow_coefficients[:, None]
+            )
+            particular = (
+                numpy.einsum(
+                    "nji,nj->ni",
+                    operators[rows],
+                    -projected_source / collision_rates[rows, numpy.newaxis],
+                )
+                / operator_norm_sq[rows, numpy.newaxis]
+            )
+            coefficient = (
+                numpy.einsum(
+                    "ni,ni->n", left_null[rows], currents[rows] - particular
+                )
+                / invariant_map[rows]
+            )
+            result[rows] = particular + right_null[rows] * coefficient[:, None]
     return result
 
 

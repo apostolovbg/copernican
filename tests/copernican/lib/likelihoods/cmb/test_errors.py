@@ -427,6 +427,39 @@ class CMBErrorTaxonomyTestCase(unittest.TestCase):
             3.0 * gravity * total_shear_source,
         )
 
+    def test_scalar_einstein_constraint_metrics_retain_tiny_terms(
+        self,
+    ) -> None:
+        """Normalize the complete term after multiplying a tiny state."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+            ScaledContext,
+        )
+
+        tiny = numpy.nextafter(0.0, 1.0)
+        state = ScaledArray(numpy.array([0.25])) * tiny
+        context = ScaledContext(
+            {
+                "acoustic_k_sq": 1.0,
+                "einstein_gravity_strength": 1.0e300,
+                "Phi": numpy.zeros(1),
+                "Hconf": 0.0,
+                "metric_momentum_constraint": numpy.zeros(1),
+                "total_density_source": state,
+                "einstein_energy_residual": state * 1.5e300,
+            }
+        )
+        metrics = evolution._scalar_einstein_constraint_metrics(
+            context, "einstein_energy_residual", strict=True
+        )
+        expected = float((state * 1.5e300).as_float()[0])
+        self.assertGreater(expected, 0.0)
+        self.assertEqual(
+            float(metrics["term_values"]["density_source"][0]), expected
+        )
+        self.assertEqual(float(metrics["normalized_values"][0]), 1.0)
+
     def test_generated_metrics_reject_missing_declared_term(self) -> None:
         """Generated constraints must not use residual-only normalization."""
 

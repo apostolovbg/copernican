@@ -18,6 +18,227 @@ from copernican.lib.likelihoods.cmb.runtime import (
 class BackgroundModuleTestCase(unittest.TestCase):
     """Exercise declared background helpers directly."""
 
+    def test_momentum_stage_cache_requires_matching_physical_inputs(self):
+        """Reuse identical scalar q moments and reject different owners."""
+
+        from copernican.lib.likelihoods.cmb.runtime import evolution
+        from tests.copernican.lib.test_model_adapter import (
+            DeclaredLCDMModelTestCase,
+        )
+        from tests.project.lib.scientific_acceptance import (
+            completion_point_contract,
+        )
+
+        self.addCleanup(cache.clear_cmb_caches)
+        plugin = DeclaredLCDMModelTestCase._build_plugin(
+            "model_ref_planck2018.yml"
+        )
+        contract = completion_point_contract(plugin, "initial")
+        physical = background._resolve_custom_cmb_physical_parameters(contract)
+        parameters = background._momentum_model_parameters(contract)
+        q_cache = {}
+        args = {"a_values": 0.001, "z_values": 999.0}
+        shared = {
+            "momentum_grid_cache": q_cache,
+            "momentum_grid_cache_parameters": parameters,
+            "momentum_grid_cache_physical": physical,
+        }
+        with mock.patch.object(
+            evolution,
+            "_declared_momentum_grid_context",
+            wraps=evolution._declared_momentum_grid_context,
+        ) as calculate:
+            expected = background._resolve_declared_background_context(
+                contract, **args
+            )
+            first = background._resolve_declared_background_context(
+                contract, **args, **shared
+            )
+            second = background._resolve_declared_background_context(
+                contract, **args, **shared
+            )
+            self.assertEqual(calculate.call_count, 2)
+            for result in (first, second):
+                self.assertEqual(result.keys(), expected.keys())
+                for name in expected:
+                    numpy.testing.assert_array_equal(
+                        result[name], expected[name]
+                    )
+            self.assertEqual(set(q_cache), {("background_only", 0.001)})
+            for difference in (
+                {"momentum_grid_cache_parameters": {**parameters, "H0": 1}},
+                {
+                    "momentum_grid_cache_physical": replace(
+                        physical, Tcmb_K=physical.Tcmb_K + 0.1
+                    )
+                },
+            ):
+                result = background._resolve_declared_background_context(
+                    contract, **args, **(shared | difference)
+                )
+                self.assertEqual(result["H"], expected["H"])
+            self.assertEqual(calculate.call_count, 4)
+
+    def test_conformal_time_mapping_inverts_and_preserves_expansion(self):
+        """Analytic expansion histories retain consistent time derivatives."""
+
+        scale_grid = numpy.geomspace(1e-5, 1.0, 257)
+        samples = numpy.geomspace(2e-5, 0.97, 51)
+        for exponent in (1.5, 2.0):
+            with self.subTest(exponent=exponent):
+                mapping = background._ConformalTimeMap(
+                    scale_grid, 70.0 * scale_grid ** (-exponent), 0.1
+                )
+                scale = background._ConformalScale(mapping)
+                expected_eta = 0.1 + (
+                    background._C_LIGHT_KM_S
+                    / 70.0
+                    * (
+                        samples ** (exponent - 1.0)
+                        - scale_grid[0] ** (exponent - 1.0)
+                    )
+                    / (exponent - 1.0)
+                )
+                eta = mapping.eta_of_a(samples)
+                numpy.testing.assert_allclose(eta, expected_eta, rtol=2e-7)
+                numpy.testing.assert_allclose(scale(eta), samples, rtol=2e-13)
+                self.assertTrue(numpy.all(mapping.hubble(eta) > 0))
+                numpy.testing.assert_allclose(
+                    scale.derivative()(eta),
+                    scale(eta) ** 2
+                    * mapping.hubble(eta)
+                    / background._C_LIGHT_KM_S,
+                    rtol=2e-14,
+                )
+                step = numpy.maximum(eta * 1e-5, 1e-7)
+                finite_difference = (scale(eta + step) - scale(eta - step)) / (
+                    2.0 * step
+                )
+                numpy.testing.assert_allclose(
+                    finite_difference, scale.derivative()(eta), rtol=2e-6
+                )
+                if exponent == 1.5:
+                    expected_second = (
+                        0.5 * (70.0 / background._C_LIGHT_KM_S) ** 2
+                    )
+                    numpy.testing.assert_allclose(
+                        scale.derivative(2)(eta), expected_second, rtol=2e-4
+                    )
+                for value in (eta[0], eta[-1], mapping.eta_grid[-1]):
+                    self.assertAlmostEqual(
+                        float(scale(value)),
+                        float(scale(numpy.array([value]))[0]),
+                        places=13,
+                    )
+
+        with self.assertRaisesRegex(ValueError, "expansion grid"):
+            background._ConformalTimeMap(scale_grid, -scale_grid, 0.1)
+
+    def test_conformal_time_inverse_brackets_varying_expansion(self):
+        """Rapid positive expansion changes cannot escape their intervals."""
+
+        scale_grid = numpy.exp(numpy.linspace(-10.0, 0.0, 25))
+        for iteration in range(8):
+            phase = numpy.arange(25) * 1.37 + iteration * 0.73
+            hubble = 70.0 * numpy.exp(1.5 * numpy.sin(phase))
+            mapping = background._ConformalTimeMap(scale_grid, hubble, 0.1)
+            scale = numpy.exp(numpy.linspace(-9.97, -0.03, 100))
+            eta = mapping.eta_of_a(scale)
+            numpy.testing.assert_allclose(
+                mapping.values(eta)[0], scale, rtol=1e-9
+            )
+            for time, expected in zip(eta[:5], scale[:5]):
+                self.assertAlmostEqual(
+                    float(mapping.values(float(time))[0] / expected),
+                    1.0,
+                    places=9,
+                )
+
+    def test_conformal_mapping_matches_declared_model_expansions(self):
+        """Declared model backgrounds retain their H(a) off-grid."""
+
+        import tempfile
+
+        from scipy.integrate import cumulative_simpson
+
+        from copernican.lib import (
+            model_adapter,
+            model_coder,
+            model_spec_validator,
+        )
+        from tests.project.lib.scientific_acceptance import (
+            completion_point_contract,
+        )
+
+        self.addCleanup(cache.clear_cmb_caches)
+        cases = (
+            ("model_lcdm.yml", "initial", 0.0),
+            ("model_lcdm_mnu.yml", "mass_006", 0.0),
+            ("model_wcdm.yml", "w_minus_09", 0.0),
+            ("model_wcdm.yml", "w_minus_09", 0.02),
+            ("model_w0wa.yml", "wa_plus_02", 0.0),
+        )
+        samples = numpy.geomspace(1e-7, 0.99, 300)
+        for filename, point, curvature in cases:
+            with self.subTest(model=filename, curvature=curvature):
+                with tempfile.TemporaryDirectory() as directory:
+                    model_path = Path("copernican/models") / filename
+                    path = model_spec_validator.validate_and_cache_model(
+                        model_path, directory
+                    )
+                    functions, model = model_coder.generate_callables(path)
+                plugin = model_adapter.build_plugin(model, functions)
+                contract = completion_point_contract(plugin, point)
+                if curvature:
+                    contract["param_map"]["omk"] = curvature
+                    contract["model_parameters"]["Omega_k"] = curvature
+                physical = background._resolve_custom_cmb_physical_parameters(
+                    contract
+                )
+                numerics = background._resolve_custom_cmb_numerics(contract)
+                result = background._build_custom_cmb_background_impl(
+                    contract, physical, numerics
+                )
+                eta = result.eta_of_a(samples)
+                scale_values = result.a_of_eta(eta)
+                hubble_values = result.H_of_eta(eta)
+                declared = background._resolve_declared_background_context(
+                    contract, a_values=samples, z_values=1.0 / samples - 1.0
+                )["H"]
+                numpy.testing.assert_allclose(
+                    scale_values, samples, rtol=2e-13
+                )
+                numpy.testing.assert_allclose(
+                    hubble_values, declared, rtol=2e-4
+                )
+                numpy.testing.assert_allclose(
+                    result.a_of_eta.derivative()(eta),
+                    scale_values
+                    * scale_values
+                    * hubble_values
+                    / background._C_LIGHT_KM_S,
+                    rtol=2e-14,
+                )
+                loga = numpy.linspace(numpy.log(result.a_grid[0]), 0.0, 8001)
+                fine_scale = numpy.exp(loga)
+                fine_H = background._resolve_declared_background_context(
+                    contract,
+                    a_values=fine_scale,
+                    z_values=1.0 / fine_scale - 1.0,
+                )["H"]
+                expected_eta = result.eta_grid[0] + cumulative_simpson(
+                    background._C_LIGHT_KM_S / (fine_scale * fine_H),
+                    x=loga,
+                    initial=0.0,
+                )
+                indices = [25, 100, 400, 1000, 2500, 4000, 6000, 7990]
+                numpy.testing.assert_allclose(
+                    result.eta_of_a(fine_scale[indices]),
+                    expected_eta[indices],
+                    rtol=2e-5,
+                )
+                cache.clear_cmb_caches()
+
     def test_background_cache_reuses_k_sampling_but_not_momentum(self):
         """A k ladder reuses its background; independent q grids do not."""
 
@@ -110,6 +331,12 @@ class BackgroundModuleTestCase(unittest.TestCase):
         bad = dict(product, visibility_grid=numpy.ones(2))
         with self.assertRaisesRegex(ValueError, "background table"):
             background._background_from_raw_product(bad)
+        old_eta = product["eta_grid"].copy()
+        old_eta[len(old_eta) // 2] += 1e-4
+        with self.assertRaisesRegex(ValueError, "conformal-time mapping"):
+            background._background_from_raw_product(
+                dict(product, eta_grid=old_eta)
+            )
 
     def test_durable_background_reassesses_independent_refinement(self):
         """Warm raw backgrounds must repeat the original resolution test."""
@@ -278,6 +505,33 @@ class BackgroundModuleTestCase(unittest.TestCase):
             histories[1].reionization_tau,
             places=12,
         )
+
+    def test_result_cache_keys_separate_normalized_bdf_versions(self):
+        """A different continuous solver must not reuse old spectra."""
+
+        from copernican.lib.likelihoods.cmb.runtime import scaled_arithmetic
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        contract = test_cmb._analytic_signal_contract()
+        for key_factory in (
+            background._custom_cmb_spectrum_cache_key,
+            background._custom_cmb_transfer_cache_key,
+        ):
+            with self.subTest(factory=key_factory.__name__):
+                keys = []
+                for version in (None, "scaled-v1", "scaled-v2", None):
+                    with mock.patch.object(
+                        scaled_arithmetic,
+                        "_NORMALIZED_BDF_VERSION",
+                        version,
+                        create=True,
+                    ):
+                        keys.append(
+                            key_factory(contract, (2, 20), None, ("TT",))
+                        )
+                self.assertEqual(keys[0], keys[3])
+                self.assertNotEqual(keys[0], keys[1])
+                self.assertNotEqual(keys[1], keys[2])
 
     def test_structural_cache_identity_ignores_model_label(self):
         """Renaming a theory must not duplicate background work."""

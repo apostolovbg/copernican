@@ -1,18 +1,22 @@
 """Exercise completion history persistence across process boundaries."""
 
+import errno
+import gc as garbage_collector
 import hashlib
 import json
+import os
 import subprocess  # nosec B404 - fixed local Python test producers.
 import sys
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
 import numpy
 
 from copernican.lib.likelihoods.cmb import durable_history, evidence_assets
-from copernican.lib.likelihoods.cmb.runtime import cache
+from copernican.lib.likelihoods.cmb.runtime import cache, history_store
 from copernican.lib.likelihoods.cmb.runtime.history_store import (
     retain_source_histories,
 )
@@ -30,6 +34,580 @@ class DurableHistoryTestCase(unittest.TestCase):
         self.identity = {"physical": "a" * 64, "numerical": "b" * 64}
         self.key = ("mode", 0.3, (b"weights", 63))
         self.values = {"source": numpy.array([1.0, 2.0, 3.0])}
+
+    def _mapped_products(self):
+        """Use a permuted complete mapped row spanning multiple tiles."""
+
+        mapped = numpy.memmap(
+            self.root / "native.dat", mode="w+", dtype=float, shape=(2, 37, 19)
+        )
+        self.addCleanup(mapped._mmap.close)
+        mapped[:] = numpy.random.default_rng(17).standard_normal(mapped.shape)
+        mapped[1, 0, 2] = -0.0
+        products = {"eta": numpy.arange(37, dtype=float)[::-1]}
+        products.update(
+            (f"state:s{column:02d}", mapped[1, :, 18 - column])
+            for column in range(19)
+        )
+        return mapped, products
+
+    def _with_mirrored_histories(self, inspect):
+        """Exercise a real request-owned mapped history and blocked mirror."""
+
+        @history_store.with_native_history_storage
+        def run():
+            with (
+                durable_history.retain_durable_histories(
+                    self.root, self.identity, "cases/first"
+                ) as store,
+                retain_source_histories(max_bytes=0),
+                mock.patch.object(
+                    history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1
+                ),
+            ):
+                history = history_store.allocate_native_history((1, 37, 19))
+                history_store._enable_native_history_mirror(history)
+                values = numpy.random.default_rng(42).standard_normal(
+                    history.shape
+                )
+                history_store._write_native_history_rows(history, 0, values)
+                eta = numpy.arange(37, dtype=float)
+                states = {
+                    f"s{index:02d}": history[0, :, index]
+                    for index in range(history.shape[2])
+                }
+                inspect(store, history, eta, states)
+
+        run()
+
+    def _native_history_manifest(self, store, label):
+        """Return the real pointer and manifest for a native-history key."""
+
+        key = ("native_evolution_history", (label,))
+        path = store.root / (store._stem(key) + ".index.json")
+        pointer = json.loads(path.read_text(encoding="utf-8"))
+        manifest = evidence_assets.read_json_artifact(
+            store.root, pointer["artifact"]
+        )
+        return key, path, pointer, manifest
+
+    def test_mirrored_histories_share_reference_safe_binary_storage(self):
+        """Independent keys survive removal of their peer's archive link."""
+
+        def inspect(store, history, eta, states):
+            cache.set_cmb_evolution_history(("first",), eta, states)
+            cache.set_cmb_evolution_history(("second",), eta, states)
+            first = self._native_history_manifest(store, "first")
+            second = self._native_history_manifest(store, "second")
+            self.assertNotEqual(
+                first[2]["key_sha256"], second[2]["key_sha256"]
+            )
+            self.assertNotEqual(first[2]["artifact"], second[2]["artifact"])
+            first_binary = store.root / first[3]["binary"]["path"]
+            second_binary = store.root / second[3]["binary"]["path"]
+            self.assertNotEqual(first_binary, second_binary)
+            self.assertTrue(os.path.samefile(first_binary, second_binary))
+            for entry in (first, second):
+                restored = store.get(entry[0])
+                numpy.testing.assert_array_equal(restored["eta"], eta)
+                for name, values in states.items():
+                    numpy.testing.assert_array_equal(
+                        restored[f"state:{name}"], values
+                    )
+            first[1].unlink()
+            (store.root / first[2]["artifact"]["path"]).unlink()
+            first_binary.unlink()
+            reopened = durable_history.DurableHistories(
+                store.root, self.identity, "cases/reopened"
+            )
+            restored = reopened.get(second[0])
+            numpy.testing.assert_array_equal(
+                restored["state:s00"], states["s00"]
+            )
+            owner = history_store._native_history_mirror(history)
+            reference = weakref.ref(owner)
+            history_store._release_native_history_mirror(history)
+            del owner
+            garbage_collector.collect()
+            self.assertIsNone(reference())
+
+        self._with_mirrored_histories(inspect)
+
+    def test_mirrored_sharing_rejects_different_content_and_scope(self):
+        """Different data, state mapping and producers cannot share a link."""
+
+        def inspect(store, history, eta, states):
+            cache.set_cmb_evolution_history(("base",), eta, states)
+            base = self._native_history_manifest(store, "base")
+            base_binary = store.root / base[3]["binary"]["path"]
+            cache.set_cmb_evolution_history(("grid",), eta + 0.125, states)
+            changed_grid = self._native_history_manifest(store, "grid")
+            self.assertFalse(
+                os.path.samefile(
+                    base_binary, store.root / changed_grid[3]["binary"]["path"]
+                )
+            )
+            permuted = dict(states)
+            permuted["s00"], permuted["s01"] = states["s01"], states["s00"]
+            cache.set_cmb_evolution_history(("permuted",), eta, permuted)
+            changed_states = self._native_history_manifest(store, "permuted")
+            self.assertFalse(
+                os.path.samefile(
+                    base_binary,
+                    store.root / changed_states[3]["binary"]["path"],
+                )
+            )
+            with durable_history.retain_durable_histories(
+                self.root, self.identity, "cases/other"
+            ) as other:
+                cache.set_cmb_evolution_history(("producer",), eta, states)
+                different = self._native_history_manifest(other, "producer")
+                self.assertFalse(
+                    os.path.samefile(
+                        base_binary,
+                        other.root / different[3]["binary"]["path"],
+                    )
+                )
+            other_identity = {**self.identity, "physical": "c" * 64}
+            with durable_history.retain_durable_histories(
+                self.root, other_identity, "cases/first"
+            ) as other:
+                cache.set_cmb_evolution_history(("identity",), eta, states)
+                different = self._native_history_manifest(other, "identity")
+                self.assertFalse(
+                    os.path.samefile(
+                        base_binary,
+                        other.root / different[3]["binary"]["path"],
+                    )
+                )
+            old_value = history[0, 3, 5].copy()
+            history[0, 3, 5] += 1
+            with self.assertRaisesRegex(ValueError, "mirror differs"):
+                cache.set_cmb_evolution_history(("changed",), eta, states)
+            history[0, 3, 5] = old_value
+            self.assertIsNone(
+                store.get(("native_evolution_history", ("changed",)))
+            )
+
+        self._with_mirrored_histories(inspect)
+
+    def test_mirrored_sharing_survives_link_and_index_failures(self):
+        """Unsupported links fall back; interrupted indexes stay intact."""
+
+        def inspect(store, _history, eta, states):
+            cache.set_cmb_evolution_history(("base",), eta, states)
+            base = self._native_history_manifest(store, "base")
+            with mock.patch.object(
+                durable_history.os,
+                "link",
+                side_effect=OSError(
+                    getattr(errno, "ENOTSUP", errno.EPERM),
+                    "links unavailable",
+                ),
+            ):
+                cache.set_cmb_evolution_history(("fallback",), eta, states)
+            fallback = self._native_history_manifest(store, "fallback")
+            self.assertFalse(
+                os.path.samefile(
+                    store.root / base[3]["binary"]["path"],
+                    store.root / fallback[3]["binary"]["path"],
+                )
+            )
+            numpy.testing.assert_array_equal(
+                store.get(fallback[0])["eta"], eta
+            )
+            with (
+                mock.patch.object(
+                    durable_history.os,
+                    "link",
+                    side_effect=OSError(errno.EIO, "link I/O failure"),
+                ),
+                self.assertRaisesRegex(OSError, "link I/O failure"),
+            ):
+                cache.set_cmb_evolution_history(("io-error",), eta, states)
+            self.assertIsNone(
+                store.get(("native_evolution_history", ("io-error",)))
+            )
+            self.assertFalse(list(store.root.rglob(".pending-*")))
+            replace = durable_history.os.replace
+
+            def interrupt_link(source, destination):
+                if str(destination).endswith(".npz"):
+                    raise OSError("interrupted archive link")
+                return replace(source, destination)
+
+            with (
+                mock.patch.object(
+                    durable_history.os, "replace", side_effect=interrupt_link
+                ),
+                self.assertRaisesRegex(OSError, "interrupted archive link"),
+            ):
+                cache.set_cmb_evolution_history(("rename-error",), eta, states)
+            self.assertIsNone(
+                store.get(("native_evolution_history", ("rename-error",)))
+            )
+            self.assertFalse(list(store.root.rglob(".pending-*")))
+            cache.set_cmb_evolution_history(("old",), eta + 0.125, states)
+            old = self._native_history_manifest(store, "old")
+            old_index = old[1].read_bytes()
+            cache.set_cmb_evolution_history(("prime",), eta, states)
+            original_write = evidence_assets.write_json_artifact
+
+            def interrupt(root, relative, payload):
+                if str(relative) == old[1].relative_to(root).as_posix():
+                    raise InterruptedError("interrupted index")
+                return original_write(root, relative, payload)
+
+            with (
+                mock.patch.object(
+                    evidence_assets,
+                    "write_json_artifact",
+                    side_effect=interrupt,
+                ),
+                self.assertRaisesRegex(InterruptedError, "interrupted index"),
+            ):
+                cache.set_cmb_evolution_history(("old",), eta, states)
+            self.assertEqual(old[1].read_bytes(), old_index)
+            numpy.testing.assert_array_equal(
+                store.get(old[0])["eta"], eta + 0.125
+            )
+
+        self._with_mirrored_histories(inspect)
+
+    def test_mirrored_sharing_rejects_a_damaged_shared_archive(self):
+        """Both linked keys and future reuse reject modified bytes."""
+
+        def inspect(store, _history, eta, states):
+            cache.set_cmb_evolution_history(("first",), eta, states)
+            cache.set_cmb_evolution_history(("second",), eta, states)
+            first = self._native_history_manifest(store, "first")
+            second = self._native_history_manifest(store, "second")
+            binary = store.root / second[3]["binary"]["path"]
+            with binary.open("ab") as stream:
+                stream.write(b"corrupt")
+            for entry in (first, second):
+                with self.assertRaisesRegex(ValueError, "binary digest"):
+                    store.get(entry[0])
+            with self.assertRaisesRegex(ValueError, "binary digest"):
+                cache.set_cmb_evolution_history(("third",), eta, states)
+
+        self._with_mirrored_histories(inspect)
+
+    def test_existing_mirrored_history_compares_without_materializing(self):
+        """An identical archive is checked without loading every array."""
+
+        def inspect(store, _history, eta, states):
+            cache.set_cmb_evolution_history(("same",), eta, states)
+            original = self._native_history_manifest(store, "same")
+            original_index = original[1].read_bytes()
+            writes = store.writes
+            with mock.patch.object(
+                store, "get", side_effect=AssertionError("materialized")
+            ):
+                cache.set_cmb_evolution_history(("same",), eta, states)
+            signed_zero = eta.copy()
+            signed_zero[0] = -0.0
+            cache.set_cmb_evolution_history(("same",), signed_zero, states)
+            self.assertEqual(original[1].read_bytes(), original_index)
+            self.assertEqual(store.writes, writes)
+            self.assertIsNotNone(store.verified_history_token(original[0]))
+            with durable_history.retain_durable_histories(
+                self.root, self.identity, "cases/next"
+            ) as reopened:
+                with mock.patch.object(
+                    reopened, "get", side_effect=AssertionError("materialized")
+                ):
+                    cache.set_cmb_evolution_history(("same",), eta, states)
+                self.assertEqual(reopened.writes, 0)
+                self.assertEqual(original[1].read_bytes(), original_index)
+                self.assertIsNotNone(
+                    reopened.verified_history_token(original[0])
+                )
+
+        self._with_mirrored_histories(inspect)
+
+    def test_existing_mirrored_history_preserves_signed_zero_equality(self):
+        """Different zero encodings retain NumPy's equality semantics."""
+
+        def inspect(store, history, eta, states):
+            mirror = history_store._native_history_mirror(history)
+
+            def set_zero(value):
+                history[0, 0, 0] = value
+                mirror.blocks.setflags(write=True)
+                mirror.blocks[0, 0, 0, 0] = value
+                mirror.blocks.setflags(write=False)
+
+            set_zero(-0.0)
+            cache.set_cmb_evolution_history(("same",), eta, states)
+            original = self._native_history_manifest(store, "same")
+            original_index = original[1].read_bytes()
+            writes = store.writes
+            set_zero(0.0)
+            with mock.patch.object(store, "get", wraps=store.get) as get:
+                cache.set_cmb_evolution_history(("same",), eta, states)
+            get.assert_called_once()
+            self.assertEqual(original[1].read_bytes(), original_index)
+            self.assertEqual(store.writes, writes)
+
+        self._with_mirrored_histories(inspect)
+
+    def test_existing_mirrored_history_detects_changes_and_corruption(self):
+        """Changed values publish normally; damaged archives fail closed."""
+
+        def inspect(store, _history, eta, states):
+            cache.set_cmb_evolution_history(("same",), eta, states)
+            original = self._native_history_manifest(store, "same")
+            changed_eta = eta.copy()
+            changed_eta[-1] += 0.25
+            cache.set_cmb_evolution_history(("same",), changed_eta, states)
+            changed = self._native_history_manifest(store, "same")
+            self.assertNotEqual(
+                changed[2]["artifact"], original[2]["artifact"]
+            )
+            numpy.testing.assert_array_equal(
+                store.get(changed[0])["eta"], changed_eta
+            )
+            binary = store.root / changed[3]["binary"]["path"]
+            with binary.open("ab") as stream:
+                stream.write(b"corrupt")
+            previous_index = changed[1].read_bytes()
+            with self.assertRaisesRegex(ValueError, "binary digest"):
+                cache.set_cmb_evolution_history(("same",), changed_eta, states)
+            self.assertEqual(changed[1].read_bytes(), previous_index)
+
+        self._with_mirrored_histories(inspect)
+
+    def test_existing_mirrored_history_rejects_forged_producer(self):
+        """A matching archive cannot bypass the linked producer check."""
+
+        def inspect(store, _history, eta, states):
+            cache.set_cmb_evolution_history(("same",), eta, states)
+            existing = self._native_history_manifest(store, "same")
+            pointer = dict(existing[2], producer="cases/forged")
+            existing[1].write_text(json.dumps(pointer), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "history link differs"):
+                cache.set_cmb_evolution_history(("same",), eta, states)
+
+        self._with_mirrored_histories(inspect)
+
+    def test_existing_mirrored_history_rejects_invalid_array_digest(self):
+        """The bounded comparison still verifies each retained array."""
+
+        def inspect(store, _history, eta, states):
+            cache.set_cmb_evolution_history(("same",), eta, states)
+            existing = self._native_history_manifest(store, "same")
+            manifest = existing[3]
+            node = manifest["products"]["items"]["histories"]["items"][
+                "state:s00"
+            ]
+            manifest["arrays"][node["key"]]["sha256"] = "0" * 64
+            altered = evidence_assets.write_json_artifact(
+                store.root, "forged-history.json", manifest
+            )
+            pointer = dict(existing[2], artifact=altered)
+            existing[1].write_text(json.dumps(pointer), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "array differs"):
+                cache.set_cmb_evolution_history(("same",), eta, states)
+
+        self._with_mirrored_histories(inspect)
+
+    def test_existing_mirrored_history_preserves_native_grid_validation(self):
+        """A matching archive with an invalid native grid is rejected."""
+
+        def inspect(store, _history, eta, states):
+            descending = eta[::-1].copy()
+            cache.set_cmb_evolution_history(("same",), descending, states)
+            with self.assertRaisesRegex(
+                ValueError, "native history is invalid"
+            ):
+                cache.set_cmb_evolution_history(("same",), descending, states)
+
+        self._with_mirrored_histories(inspect)
+
+    def test_mapped_writer_matches_general_artifact_and_readback(self):
+        """Mapped tiles preserve the exact existing digest and archive form."""
+
+        _, products = self._mapped_products()
+        fast = durable_history.DurableHistories(
+            self.root / "fast", self.identity, "cases/first"
+        )
+        baseline = durable_history.DurableHistories(
+            self.root / "baseline", self.identity, "cases/first"
+        )
+        with mock.patch.object(
+            durable_history,
+            "_write_mapped_histories",
+            wraps=durable_history._write_mapped_histories,
+        ) as writer:
+            fast.set(self.key, products)
+            writer.assert_called_once()
+        with mock.patch.object(
+            durable_history, "_mapped_history_row", return_value=None
+        ):
+            baseline.set(self.key, products)
+        relative = fast._stem(self.key) + ".index.json"
+        index = json.loads((fast.root / relative).read_text())
+        self.assertEqual(
+            index, json.loads((baseline.root / relative).read_text())
+        )
+        entry = index["artifact"]
+        fast_manifest = evidence_assets.read_json_artifact(fast.root, entry)
+        baseline_manifest = evidence_assets.read_json_artifact(
+            baseline.root, entry
+        )
+        self.assertEqual(fast_manifest, baseline_manifest)
+        binary = fast_manifest["binary"]["path"]
+        self.assertEqual(
+            (fast.root / binary).read_bytes(),
+            (baseline.root / binary).read_bytes(),
+        )
+        restored = fast.get(self.key)
+        for name, values in products.items():
+            numpy.testing.assert_array_equal(restored[name], values)
+
+    def test_mapped_writer_falls_back_for_other_histories(self):
+        """Unsorted, partial, duplicated and mixed arrays use the old path."""
+
+        _, products = self._mapped_products()
+        cases = [
+            dict(reversed(list(products.items()))),
+            {
+                name: values
+                for name, values in products.items()
+                if name != "state:s00"
+            },
+            {**products, "state:s00": products["state:s01"]},
+            {**products, "eta": products["eta"].astype(numpy.float32)},
+            {**products, "unrelated": products["eta"]},
+        ]
+        store = durable_history.DurableHistories(
+            self.root / "fallback", self.identity, "cases/first"
+        )
+        with mock.patch.object(
+            durable_history,
+            "_write_mapped_histories",
+            side_effect=AssertionError("unexpected mapped writer"),
+        ):
+            for index, case in enumerate(cases):
+                key = ("fallback", index)
+                store.set(key, case)
+                restored = store.get(key)
+                for name, values in case.items():
+                    numpy.testing.assert_array_equal(restored[name], values)
+            with mock.patch.object(durable_history, "_MAPPED_TILE_CELLS", 20):
+                store.set(("oversized",), products)
+
+    def test_mapped_writer_publishes_when_duplicate_archive_cannot_fit(self):
+        """One archive is sufficient even when another copy cannot fit."""
+
+        _, products = self._mapped_products()
+        store = durable_history.DurableHistories(
+            self.root / "single-archive", self.identity, "cases/first"
+        )
+        with mock.patch(
+            "shutil.copyfileobj", side_effect=OSError("disk budget exceeded")
+        ):
+            try:
+                store.set(self.key, products)
+            except OSError as error:
+                self.fail(f"Publishing needed a duplicate archive: {error}")
+        restored = store.get(self.key)
+        for name, values in products.items():
+            numpy.testing.assert_array_equal(restored[name], values)
+
+    def test_mapped_writer_cleans_up_if_archive_promotion_fails(self):
+        """Interrupted archive publication leaves the old index readable."""
+
+        mapped, products = self._mapped_products()
+        store = durable_history.DurableHistories(
+            self.root / "promotion", self.identity, "cases/first"
+        )
+        store.set(self.key, products)
+        index_path = store.root / (store._stem(self.key) + ".index.json")
+        old_index = index_path.read_bytes()
+        old_values = store.get(self.key)["state:s15"].copy()
+        mapped[1, 4, 3] = 2.0
+        for operation in ("os.fsync", "os.replace"):
+            with (
+                self.subTest(operation=operation),
+                mock.patch(operation, side_effect=OSError("interrupted")),
+                self.assertRaisesRegex(OSError, "interrupted"),
+            ):
+                store.set(self.key, products)
+            self.assertEqual(index_path.read_bytes(), old_index)
+            self.assertFalse(list(store.root.rglob(".pending-*")))
+            numpy.testing.assert_array_equal(
+                store.get(self.key)["state:s15"], old_values
+            )
+        with (
+            mock.patch(
+                "numpy.lib.format.write_array", side_effect=KeyboardInterrupt
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            store.set(self.key, products)
+        self.assertEqual(index_path.read_bytes(), old_index)
+        self.assertFalse(list(store.root.rglob(".pending-*")))
+        numpy.testing.assert_array_equal(
+            store.get(self.key)["state:s15"], old_values
+        )
+
+    def test_mapped_writer_rejects_nonfinite_and_preserves_old_index(self):
+        """Failed streamed writes cannot publish invalid or partial data."""
+
+        mapped, products = self._mapped_products()
+        store = durable_history.DurableHistories(
+            self.root / "atomic", self.identity, "cases/first"
+        )
+        for value in (numpy.nan, numpy.inf, -numpy.inf):
+            mapped[1, 4, 3] = value
+            with self.assertRaisesRegex(ValueError, "arrays must be finite"):
+                store.set(self.key, products)
+            self.assertIsNone(store.get(self.key))
+        mapped[1, 4, 3] = 1.0
+        products["eta"][5] = numpy.nan
+        with self.assertRaisesRegex(ValueError, "arrays must be finite"):
+            store.set(self.key, products)
+        products["eta"][5] = 31.0
+        store.set(self.key, products)
+        index_path = store.root / (store._stem(self.key) + ".index.json")
+        old_index = index_path.read_bytes()
+        old_values = store.get(self.key)["state:s15"].copy()
+        mapped[1, 4, 3] = 2.0
+        with (
+            mock.patch.object(
+                evidence_assets,
+                "_atomic_write",
+                side_effect=OSError("interrupted publication"),
+            ),
+            self.assertRaisesRegex(OSError, "interrupted publication"),
+        ):
+            store.set(self.key, products)
+        self.assertEqual(index_path.read_bytes(), old_index)
+        numpy.testing.assert_array_equal(
+            store.get(self.key)["state:s15"], old_values
+        )
+        original_write = evidence_assets.write_json_artifact
+
+        def interrupt_index(root, relative, payload):
+            if str(relative).endswith(".index.json"):
+                raise OSError("interrupted index")
+            return original_write(root, relative, payload)
+
+        with (
+            mock.patch.object(
+                evidence_assets,
+                "write_json_artifact",
+                side_effect=interrupt_index,
+            ),
+            self.assertRaisesRegex(OSError, "interrupted index"),
+        ):
+            store.set(self.key, products)
+        self.assertEqual(index_path.read_bytes(), old_index)
+        numpy.testing.assert_array_equal(
+            store.get(self.key)["state:s15"], old_values
+        )
 
     def test_bdfcheckpoint_due_respects_elapsed_interval(self):
         """BDFCheckpoint.due uses the configured monotonic time budget."""
@@ -134,6 +712,356 @@ class DurableHistoryTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             restored.restore(numpy.empty(shape))
 
+    def test_checkpoint_only_retires_prior_prefix_and_recomputes_it(self):
+        """Keep one restart prefix and retain request-local sources."""
+
+        histories = numpy.arange(18.0).reshape(1, 6, 3)
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            self.assertIsNone(durable_history.active_durable_products())
+            with retain_source_histories(max_bytes=0) as sources:
+                sources.set(self.key, self.values)
+                numpy.testing.assert_array_equal(
+                    sources.get(self.key)["source"], self.values["source"]
+                )
+                self.assertEqual(store.writes, 0)
+            first = durable_history.RKCheckpoint(
+                store, ("first",), interval_seconds=0
+            )
+            second = durable_history.RKCheckpoint(
+                store, ("second",), interval_seconds=0
+            )
+            first.record(histories, 1, stats)
+            first_index = self.root / (first.stem + ".rk-index.json")
+            first_artifact = first.entries[0]["artifact"]
+            first_binary = evidence_assets.read_json_artifact(
+                self.root, first_artifact
+            )["binary"]["path"]
+            second.record(histories, 2, stats)
+            self.assertFalse(first_index.exists())
+            self.assertFalse((self.root / first_artifact["path"]).exists())
+            self.assertFalse((self.root / first_binary).exists())
+            first.record(histories, 3, stats)
+            self.assertFalse(
+                (self.root / (second.stem + ".rk-index.json")).exists()
+            )
+            self.assertEqual(len(first.entries), 1)
+            restored = numpy.empty_like(histories)
+            self.assertEqual(first.restore(restored), (3, stats))
+            numpy.testing.assert_array_equal(restored[:, :4], histories[:, :4])
+            with self.assertRaises((BlockingIOError, OSError)):
+                with durable_history.retain_durable_histories(
+                    self.root,
+                    self.identity,
+                    "cases/concurrent",
+                    checkpoint_only=True,
+                ):
+                    pass
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/retry", checkpoint_only=True
+        ) as store:
+            fresh = durable_history.RKCheckpoint(store, ("first",))
+            restored = numpy.empty_like(histories)
+            self.assertEqual(fresh.restore(restored), (3, stats))
+            numpy.testing.assert_array_equal(restored[:, :4], histories[:, :4])
+        with self.assertRaisesRegex(ValueError, "another identity"):
+            with durable_history.retain_durable_histories(
+                self.root,
+                {**self.identity, "physical": "c" * 64},
+                "cases/changed",
+                checkpoint_only=True,
+            ):
+                pass
+
+    def test_checkpoint_only_retires_bdf_and_rk_across_modes(self):
+        """An interleaved BDF prefix is rebuilt after an RK replacement."""
+
+        history = numpy.arange(8.0).reshape(2, 4)
+        state = {"accepted_steps": 2, "t": 1.0, "evaluated": 2, "nfev": 5}
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            bdf = durable_history.BDFCheckpoint(
+                store, ("bdf",), interval_seconds=0
+            )
+            rk_checkpoint = durable_history.RKCheckpoint(
+                store, ("rk",), interval_seconds=0
+            )
+            bdf.record(history, 2, state)
+            rk_checkpoint.record(numpy.arange(12.0).reshape(1, 4, 3), 1, stats)
+            self.assertFalse(
+                (self.root / (bdf.stem + ".bdf-index.json")).exists()
+            )
+            final_state = {
+                "accepted_steps": 4,
+                "t": 2.0,
+                "evaluated": 4,
+                "nfev": 9,
+            }
+            bdf.record(history, 4, final_state)
+            self.assertFalse(
+                (self.root / (rk_checkpoint.stem + ".rk-index.json")).exists()
+            )
+            restored = numpy.empty_like(history)
+            self.assertEqual(bdf.restore(restored), final_state)
+            numpy.testing.assert_array_equal(restored, history)
+
+    def test_first_checkpoint_recovers_or_cleans_interrupted_publication(self):
+        """The first index is recovered, or unindexed chunks are removed."""
+
+        histories = numpy.arange(12.0).reshape(1, 4, 3)
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            checkpoint = durable_history.RKCheckpoint(
+                store, ("mode",), interval_seconds=0
+            )
+            with (
+                mock.patch.object(
+                    store,
+                    "_publish_checkpoint",
+                    side_effect=OSError("interrupted publication"),
+                ),
+                self.assertRaisesRegex(OSError, "interrupted publication"),
+            ):
+                checkpoint.record(histories, 1, stats)
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/retry", checkpoint_only=True
+        ) as store:
+            checkpoint = durable_history.RKCheckpoint(store, ("mode",))
+            restored = numpy.empty_like(histories)
+            self.assertEqual(checkpoint.restore(restored), (1, stats))
+            numpy.testing.assert_array_equal(restored[:, :2], histories[:, :2])
+
+        incomplete = self.root / "incomplete"
+        original_write = evidence_assets.write_array_products
+
+        def interrupt_chunk(*args, **kwargs):
+            original_write(*args, **kwargs)
+            raise OSError("interrupted chunk")
+
+        with durable_history.retain_durable_histories(
+            incomplete, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            checkpoint = durable_history.RKCheckpoint(
+                store, ("mode",), interval_seconds=0
+            )
+            with (
+                mock.patch.object(
+                    evidence_assets,
+                    "write_array_products",
+                    side_effect=interrupt_chunk,
+                ),
+                self.assertRaisesRegex(OSError, "interrupted chunk"),
+            ):
+                checkpoint.record(histories, 1, stats)
+            self.assertTrue(list(incomplete.rglob("*.npz")))
+        with durable_history.retain_durable_histories(
+            incomplete, self.identity, "cases/retry", checkpoint_only=True
+        ):
+            self.assertFalse(list(incomplete.rglob("*.npz")))
+            self.assertFalse(
+                (incomplete / "resume/active-checkpoint.json").exists()
+            )
+
+    def test_checkpoint_recovers_an_interrupted_index_append(self):
+        """A durable append remains restartable if marker publication fails."""
+
+        histories = numpy.arange(18.0).reshape(1, 6, 3)
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        original_write = evidence_assets.write_json_artifact
+
+        def interrupt_marker(root, relative, payload):
+            if relative == "resume/active-checkpoint.json":
+                raise OSError("interrupted marker")
+            return original_write(root, relative, payload)
+
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            checkpoint = durable_history.RKCheckpoint(
+                store, ("mode",), interval_seconds=0
+            )
+            checkpoint.record(histories, 1, stats)
+            with (
+                mock.patch.object(
+                    evidence_assets,
+                    "write_json_artifact",
+                    side_effect=interrupt_marker,
+                ),
+                self.assertRaisesRegex(OSError, "interrupted marker"),
+            ):
+                checkpoint.record(histories, 3, stats)
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/retry", checkpoint_only=True
+        ) as store:
+            checkpoint = durable_history.RKCheckpoint(store, ("mode",))
+            restored = numpy.empty_like(histories)
+            self.assertEqual(checkpoint.restore(restored), (3, stats))
+            numpy.testing.assert_array_equal(restored[:, :4], histories[:, :4])
+
+    def test_unpublished_replacement_is_cleaned_before_retry(self):
+        """An interrupted switch cannot restore or accumulate an orphan."""
+
+        histories = numpy.arange(12.0).reshape(1, 4, 3)
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            first = durable_history.RKCheckpoint(
+                store, ("first",), interval_seconds=0
+            )
+            second = durable_history.RKCheckpoint(
+                store, ("second",), interval_seconds=0
+            )
+            first.record(histories, 1, stats)
+            with (
+                mock.patch.object(
+                    store,
+                    "_publish_checkpoint",
+                    side_effect=OSError("interrupted switch"),
+                ),
+                self.assertRaisesRegex(OSError, "interrupted switch"),
+            ):
+                second.record(histories, 2, stats)
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/retry", checkpoint_only=True
+        ) as store:
+            second = durable_history.RKCheckpoint(
+                store, ("second",), interval_seconds=0
+            )
+            self.assertIsNone(second.restore(numpy.empty_like(histories)))
+            second.record(histories, 2, stats)
+            restored = numpy.empty_like(histories)
+            self.assertEqual(second.restore(restored), (2, stats))
+            numpy.testing.assert_array_equal(restored[:, :3], histories[:, :3])
+            self.assertEqual(len(list(self.root.rglob("*.npz"))), 1)
+
+    def test_checkpoint_retirement_rejects_symbolic_links(self):
+        """Retirement cannot follow a chunk link to unrelated data."""
+
+        store = durable_history.DurableHistories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        )
+        stem = store._stem(("rk_checkpoint", ("mode",)))
+        index = stem + ".rk-index.json"
+        scope = self.root / "resume" / store.scope
+        scope.mkdir(parents=True)
+        victim = scope / "unrelated.json"
+        victim.write_text("keep", encoding="utf-8")
+        link = self.root / (stem + ".rk-chunk-example.json")
+        try:
+            link.symlink_to(victim)
+        except OSError as error:
+            self.skipTest(f"symbolic links unavailable: {error}")
+        with self.assertRaisesRegex(ValueError, "escaped scope"):
+            store._remove_retired_checkpoint(
+                {
+                    "index": index,
+                    "paths": [link.relative_to(self.root).as_posix()],
+                }
+            )
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+    def test_checkpoint_retirement_finishes_after_interruption(self):
+        """An interruption leaves the new prefix and pending cleanup intact."""
+
+        histories = numpy.arange(12.0).reshape(1, 4, 3)
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            first = durable_history.RKCheckpoint(
+                store, ("first",), interval_seconds=0
+            )
+            second = durable_history.RKCheckpoint(
+                store, ("second",), interval_seconds=0
+            )
+            first.record(histories, 1, stats)
+            with (
+                mock.patch.object(
+                    store,
+                    "_remove_retired_checkpoint",
+                    side_effect=OSError("interrupted cleanup"),
+                ),
+                self.assertRaisesRegex(OSError, "interrupted cleanup"),
+            ):
+                second.record(histories, 2, stats)
+            self.assertTrue(
+                (self.root / (first.stem + ".rk-index.json")).exists()
+            )
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/retry", checkpoint_only=True
+        ) as store:
+            self.assertFalse(
+                (self.root / (first.stem + ".rk-index.json")).exists()
+            )
+            restored = numpy.empty_like(histories)
+            second = durable_history.RKCheckpoint(store, ("second",))
+            self.assertEqual(second.restore(restored), (2, stats))
+            numpy.testing.assert_array_equal(restored[:, :3], histories[:, :3])
+
+    def test_suspended_durable_scope_restores_outer_store_on_failure(self):
+        """An ordinary request cannot leak into an enclosing durable store."""
+
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/outer"
+        ) as outer:
+            with self.assertRaisesRegex(RuntimeError, "interruption"):
+                with durable_history.without_durable_histories():
+                    self.assertIsNone(
+                        durable_history.active_durable_histories()
+                    )
+                    raise RuntimeError("interruption")
+            self.assertIs(durable_history.active_durable_histories(), outer)
+        self.assertIsNone(durable_history.active_durable_histories())
+
     def test_interrupted_producer_reloads_in_fresh_process(self):
         """Completed source and independent native histories survive exit."""
 
@@ -224,6 +1152,73 @@ with retain_durable_histories(sys.argv[1], identity, "cases/retry") as durable:
                     self.root, identity, "cases/other"
                 ).get(self.key)
             )
+
+    def test_checkpoint_only_resume_matches_fresh_scalar_evolution(self):
+        """Checkpoint-only restart reproduces a cold physical trajectory."""
+
+        code = """
+import hashlib, json, os, sys
+from copernican.lib.likelihoods.cmb.durable_history import (
+    RKCheckpoint, retain_durable_histories, without_durable_histories,
+)
+from copernican.lib.likelihoods.cmb.runtime import execution, mode_evolution
+from copernican.lib.likelihoods.cmb.runtime.history_store import (
+    retain_source_histories,
+)
+from tests.copernican.lib.likelihoods.cmb import test_cmb
+raw = test_cmb._speedup_contract(
+    test_cmb._declared_scalar_hierarchy_contract(
+        include_massive_neutrino=True))
+raw["numerical"].update(k_sample_count=4, k_max=0.03)
+contract = test_cmb._prepare_declared_contract(raw)
+identity = {"physical": "a" * 64, "numerical": "b" * 64}
+mode_evolution._can_batch_declared_evolution = lambda **kwargs: False
+if sys.argv[2] == "interrupted":
+    def interrupted_checkpoint(store, key, **kwargs):
+        checkpoint = RKCheckpoint(store, key, interval_seconds=0, **kwargs)
+        original_record = checkpoint.record
+        def interrupt(histories, interval, stats):
+            original_record(histories, interval, stats)
+            if interval == 3:
+                os._exit(42)
+        checkpoint.record = interrupt
+        return checkpoint
+    execution.RKCheckpoint = interrupted_checkpoint
+scope = (without_durable_histories() if sys.argv[2] == "cold" else
+         retain_durable_histories(
+             sys.argv[1], identity, "cases/" + sys.argv[2],
+             checkpoint_only=True))
+with scope:
+    with retain_source_histories(max_bytes=0):
+        result = execution._compute_custom_cmb_spectrum_data_impl(
+            contract, (2,), source_probe=(0.001,),
+            requested_spectra=("TT",),
+            performance_timer=execution.PhaseTimer())
+        digests = {name: hashlib.sha256(values.tobytes()).hexdigest()
+                   for name, values in result.sources[0.001].items()}
+        print(json.dumps({"digests": digests,
+            "restored": result.runtime_envelope.get(
+                "scalar_checkpoint_restored_intervals", 0)}))
+"""
+        outputs = []
+        for attempt in ("interrupted", "resumed", "cold"):
+            result = subprocess.run(  # nosec B603 - fixed test producer.
+                [sys.executable, "-c", code, str(self.root), attempt],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            self.assertEqual(
+                result.returncode,
+                42 if attempt == "interrupted" else 0,
+                result.stderr,
+            )
+            if attempt != "interrupted":
+                outputs.append(json.loads(result.stdout))
+        self.assertEqual(outputs[0]["restored"], 3)
+        self.assertEqual(outputs[0]["digests"], outputs[1]["digests"])
+        self.assertEqual(len(list(self.root.rglob("*.rk-index.json"))), 1)
+        self.assertFalse(list(self.root.rglob("*.product-index.json")))
 
     def test_interrupted_scalar_split_resumes_in_fresh_process(self):
         """A scalar massive-neutrino trajectory survives process exit."""

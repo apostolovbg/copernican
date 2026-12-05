@@ -1,5 +1,6 @@
 """Focused tests for the declared CMB cache module."""
 
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,6 +13,23 @@ from copernican.lib.likelihoods.cmb.runtime import cache
 
 class CacheModuleTestCase(unittest.TestCase):
     """Exercise declared cache helpers directly."""
+
+    def test_stage_context_cache_evicts_least_recently_used(self):
+        """A stage cache keeps its capacity and preserves retained values."""
+
+        store = cache._StageContextCache(limit=2)
+        store["a"] = 1
+        store["b"] = 2
+        self.assertEqual(store.get("a"), 1)
+        store["c"] = 3
+        self.assertEqual(len(store), 2)
+        self.assertIsNone(store.get("b"))
+        self.assertEqual(store.get("a"), 1)
+        store["a"] = 4
+        self.assertEqual(store.get("a"), 4)
+        self.assertEqual(store.get("missing", 5), 5)
+        with self.assertRaises(ValueError):
+            cache._StageContextCache(limit=0)
 
     def test_resolution_hints_are_isolated_controls_and_parameter_scoped(self):
         cache.clear_cmb_caches()
@@ -61,6 +79,209 @@ class CacheModuleTestCase(unittest.TestCase):
             self.assertGreater(store.snapshot()["loads"], 0)
             self.assertEqual(set(histories), {"eta"})
         self.assertIsNone(cache.get_cmb_evolution_history("mode"))
+
+    def test_normalized_native_history_survives_spill_and_durable_readback(
+        self,
+    ):
+        """Keep compact per-state scales and normalized samples together."""
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.history_store import (
+            retain_source_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        eta = numpy.arange(5, dtype=float)
+        tiny = numpy.nextafter(0.0, 1.0)
+        histories = NormalizedHistories(
+            {"z": numpy.arange(5, dtype=float), "a": numpy.full(5, 0.25)},
+            [2.0, tiny],
+        )
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        with tempfile.TemporaryDirectory() as root:
+            with (
+                retain_durable_histories(Path(root), identity, "first"),
+                retain_source_histories(max_bytes=0),
+            ):
+                cache.set_cmb_evolution_history("mode", eta, histories)
+            with (
+                retain_durable_histories(Path(root), identity, "second"),
+                retain_source_histories(max_bytes=0),
+            ):
+                restored_eta, restored = cache.get_cmb_evolution_history(
+                    "mode"
+                )
+                numpy.testing.assert_array_equal(restored_eta, eta)
+                self.assertIsInstance(restored, NormalizedHistories)
+                self.assertGreater(
+                    float((restored["a"] * 1.0e300).as_float()[0]), 0.0
+                )
+                numpy.testing.assert_array_equal(
+                    restored["z"].as_float(), numpy.arange(5) * 2.0
+                )
+
+    def test_oversized_history_spills_without_a_resident_copy(self):
+        """Oversized views spill directly instead of duplicating the matrix."""
+
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+
+        store = history_store.RequestSourceHistoryStore(max_bytes=0)
+        self.addCleanup(store.clear)
+        matrix = numpy.arange(24, dtype=float).reshape(8, 3)
+        histories = {
+            "eta": numpy.arange(8, dtype=float),
+            "state:a": matrix[:, 0],
+            "state:b": matrix[:, 1],
+        }
+        with mock.patch.object(
+            history_store,
+            "_copy_history_arrays",
+            side_effect=AssertionError("oversized history was copied"),
+        ):
+            store.set("oversized", histories)
+        self.assertEqual(store.snapshot()["spills"], 1)
+        self.assertEqual(store.snapshot()["resident_bytes"], 0)
+        retained = store.get("oversized")
+        self.assertIsNotNone(retained)
+        for name, values in histories.items():
+            numpy.testing.assert_array_equal(retained[name], values)
+
+    def test_mapped_native_validation_checks_only_selected_row(self):
+        """Mapped columns use bounded checks without inspecting other modes."""
+
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+
+        with tempfile.TemporaryFile() as stream:
+            matrix = numpy.memmap(
+                stream, dtype=float, mode="w+", shape=(2, 520, 7)
+            )
+            matrix[:] = numpy.arange(matrix.size).reshape(matrix.shape)
+            matrix[0, 0, 0] = numpy.nan
+            eta = numpy.arange(520, dtype=float)
+            values = {
+                "eta": eta,
+                **{
+                    f"state:{index}": numpy.asarray(matrix[1, :, index])
+                    for index in reversed(range(7))
+                },
+            }
+            store = history_store.RequestSourceHistoryStore(max_bytes=2**25)
+            with mock.patch.object(
+                numpy, "isfinite", wraps=numpy.isfinite
+            ) as isfinite:
+                store.set("mapped", values)
+            scanned = [
+                call.args[0]
+                for call in isfinite.call_args_list
+                if isinstance(call.args[0], numpy.ndarray)
+                and call.args[0].ndim == 2
+            ]
+            self.assertTrue(scanned)
+            self.assertTrue(all(block.shape[0] <= 256 for block in scanned))
+            retained = store.get("mapped")
+            for name, expected in values.items():
+                numpy.testing.assert_array_equal(retained[name], expected)
+            store.clear()
+
+            # A NaN in an unselected column must not reject a partial bundle.
+            matrix[1, 0, 0] = numpy.nan
+            partial = {
+                name: value
+                for name, value in values.items()
+                if name != "state:0"
+            }
+            with mock.patch.object(
+                numpy, "isfinite", wraps=numpy.isfinite
+            ) as isfinite:
+                store.set("partial", partial)
+            self.assertFalse(
+                any(
+                    isinstance(call.args[0], numpy.ndarray)
+                    and call.args[0].ndim == 2
+                    for call in isfinite.call_args_list
+                )
+            )
+            for name, expected in partial.items():
+                numpy.testing.assert_array_equal(
+                    store.get("partial")[name], expected
+                )
+            store.clear()
+            matrix._mmap.close()
+
+    def test_mapped_native_validation_rejects_nonfinite_and_bad_vectors(self):
+        """Block edges and general mappings retain the original rejections."""
+
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+
+        with tempfile.TemporaryFile() as stream:
+            matrix = numpy.memmap(
+                stream, dtype=float, mode="w+", shape=(1, 520, 7)
+            )
+            matrix[:] = 1.0
+            eta = numpy.arange(520, dtype=float)
+            values = {
+                "eta": eta,
+                **{
+                    f"state:{index}": numpy.asarray(matrix[0, :, index])
+                    for index in range(7)
+                },
+            }
+            store = history_store.RequestSourceHistoryStore(max_bytes=2**25)
+            for row in (0, 255, 256, 519):
+                for column in (0, 3, 6):
+                    for nonfinite in (numpy.nan, numpy.inf, -numpy.inf):
+                        with self.subTest(
+                            row=row, column=column, value=nonfinite
+                        ):
+                            matrix[0, row, column] = nonfinite
+                            with self.assertRaisesRegex(
+                                ValueError, "finite vectors"
+                            ):
+                                store.set("invalid", values)
+                            matrix[0, row, column] = 1.0
+            eta[256] = numpy.inf
+            with self.assertRaisesRegex(ValueError, "finite vectors"):
+                store.set("invalid eta", values)
+            eta[256] = 256.0
+            with self.assertRaisesRegex(ValueError, "share a grid"):
+                store.set(
+                    "different lengths", {"eta": eta, "state:x": eta[:-1]}
+                )
+            with self.assertRaisesRegex(ValueError, "finite vectors"):
+                store.set("bad rank", {"eta": eta, "state:x": matrix[0]})
+            with self.assertRaisesRegex(ValueError, "finite vectors"):
+                store.set("empty", {})
+            store.clear()
+            matrix._mmap.close()
+
+    def test_durable_oversized_history_avoids_request_local_spill(self):
+        """Durable products remain authoritative above the memory budget."""
+
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+
+        store = history_store.RequestSourceHistoryStore(max_bytes=0)
+        durable = mock.Mock()
+        histories = {"state": numpy.arange(8, dtype=float)}
+        with (
+            mock.patch.object(
+                history_store,
+                "active_durable_products",
+                return_value=durable,
+            ),
+            mock.patch.object(
+                history_store,
+                "_copy_history_arrays",
+                side_effect=AssertionError("oversized history was copied"),
+            ),
+        ):
+            store.set("durable", histories)
+        durable.set.assert_called_once()
+        self.assertEqual(store.snapshot()["spills"], 0)
+        self.assertEqual(store.snapshot()["resident_bytes"], 0)
 
     def test_performance_record_retains_scoped_work_separately_from_times(
         self,

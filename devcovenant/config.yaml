@@ -552,6 +552,8 @@ autogen_metadata_overlays:
     - .github/workflows/ci.yml
     skipped_globs:
     - '*_old.*'
+    - .DS_Store
+    - '**/.DS_Store'
     - .matplotlib-cache/**
     - copernican/rng_minigames/**/ai_settings.yml
     skipped_prefixes:

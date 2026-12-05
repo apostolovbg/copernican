@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import math
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy
 from scipy.integrate import cumulative_trapezoid, solve_ivp
@@ -25,7 +25,7 @@ from ....perturbation_contract import (
     _evaluate_compiled_expression_noerr,
     evaluate_compiled_expression,
 )
-from . import cache
+from . import cache, scaled_arithmetic
 
 _C_LIGHT_KM_S = 299_792.458
 _CACHE_PRECISION = 15
@@ -433,6 +433,9 @@ def _resolve_declared_background_context(
     a_values: Any,
     z_values: Any,
     include_q_resolved: bool = True,
+    momentum_grid_cache: dict | None = None,
+    momentum_grid_cache_parameters: Mapping[str, Any] | None = None,
+    momentum_grid_cache_physical: Any = None,
 ) -> dict[str, Any]:
     """Return the resolved declared background graph context.
 
@@ -503,12 +506,55 @@ def _resolve_declared_background_context(
                 Neff=_scalar("Neff", 0.0),
                 Tcmb_K=_scalar("Tcmb_K", _scalar("Tcmb", 2.7255)),
             )
-            q_context = _declared_momentum_grid_context(
-                perturbation_data,
-                model_parameters=_momentum_model_parameters(contract),
-                physical_params=physical_stub,
-                scale_factor=numpy.asarray(a_values, dtype=float),
+            q_parameters = _momentum_model_parameters(contract)
+            scale = numpy.asarray(a_values, dtype=float)
+            # Reuse full stage moments when available. Background-only
+            # moments use a separate cache key because hierarchy consumers
+            # require per-bin pressure, momentum, and shear terms.
+            share_q = (
+                momentum_grid_cache is not None
+                and momentum_grid_cache_parameters is not None
+                and momentum_grid_cache_physical is not None
+                and scale.ndim == 0
+                and len(q_parameters) == len(momentum_grid_cache_parameters)
+                and all(
+                    isinstance(
+                        value, (int, float, numpy.integer, numpy.floating)
+                    )
+                    and name in momentum_grid_cache_parameters
+                    and float(value) == momentum_grid_cache_parameters[name]
+                    for name, value in q_parameters.items()
+                )
+                and all(
+                    getattr(physical_stub, name)
+                    == getattr(momentum_grid_cache_physical, name, None)
+                    for name in (
+                        "hubble_ratio",
+                        "Omega_nu0",
+                        "Neff",
+                        "Tcmb_K",
+                    )
+                )
             )
+            background_cache_key = None
+            q_context = None
+            if share_q:
+                background_cache_key = ("background_only", float(scale))
+                q_context = momentum_grid_cache.get(float(scale))
+                if q_context is None:
+                    q_context = momentum_grid_cache.get(background_cache_key)
+            if q_context is None:
+                q_context = _declared_momentum_grid_context(
+                    perturbation_data,
+                    model_parameters=q_parameters,
+                    physical_params=physical_stub,
+                    scale_factor=scale,
+                    background_only=True,
+                )
+                if share_q:
+                    momentum_grid_cache[("background_only", float(scale))] = (
+                        q_context
+                    )
             exact_density = q_context.get("massive_neutrino_density_fraction")
             if exact_density is not None and "Omega_nu_massive0" in resolved:
                 exact_array = numpy.asarray(exact_density, dtype=float)
@@ -1684,6 +1730,208 @@ class _CustomCMBPhysicalParameters:
     quantity_provenance: tuple[tuple[str, str], ...] = ()
 
 
+class _ConformalTimeMap:
+    """Integrate and invert one expansion history in log scale factor."""
+
+    def __init__(self, scale, hubble, initial_eta):
+        """Construct the monotone time integral from physical expansion."""
+
+        self.log_scale = numpy.log(numpy.asarray(scale, dtype=float))
+        hubble = numpy.asarray(hubble, dtype=float)
+        if (
+            self.log_scale.ndim != 1
+            or hubble.shape != self.log_scale.shape
+            or not numpy.all(numpy.diff(self.log_scale) > 0)
+            or not numpy.all(numpy.isfinite(hubble))
+            or not numpy.all(hubble > 0)
+        ):
+            raise ValueError("conformal-time expansion grid is invalid")
+        self.rate = PchipInterpolator(
+            self.log_scale,
+            _C_LIGHT_KM_S / (numpy.exp(self.log_scale) * hubble),
+            extrapolate=False,
+        )
+        self.integral = self.rate.antiderivative()
+        self.rate_derivative = self.rate.derivative()
+        self.initial_eta = float(initial_eta)
+        self.eta_grid = self.initial_eta + self.integral(self.log_scale)
+        if not numpy.all(numpy.diff(self.eta_grid) > 0):
+            raise ValueError("conformal-time expansion is not monotone")
+        self.inverse_seed = PchipInterpolator(
+            self.eta_grid, self.log_scale, extrapolate=False
+        )
+        self._last_sample = None
+
+    def eta_of_a(self, scale):
+        """Return conformal time, with linear endpoint extrapolation."""
+
+        scale = numpy.asarray(scale, dtype=float)
+        limits = numpy.exp(self.log_scale[[0, -1]])
+        clipped = numpy.clip(scale, limits[0], limits[1])
+        result = self.initial_eta + self.integral(numpy.log(clipped))
+        for index, mask in ((0, scale < limits[0]), (-1, scale > limits[1])):
+            slope = limits[index] / self.rate(self.log_scale[index])
+            result = numpy.where(
+                mask,
+                self.eta_grid[index] + (scale - limits[index]) / slope,
+                result,
+            )
+        return result
+
+    def values(self, eta):
+        """Return scale factor and its first two conformal derivatives."""
+
+        eta = numpy.asarray(eta, dtype=float)
+        scalar = eta.ndim == 0
+        cached = self._last_sample
+        if scalar and cached is not None and cached[0] == float(eta):
+            return cached[1]
+        if scalar:
+            value = float(eta)
+            if value < self.eta_grid[0] or value > self.eta_grid[-1]:
+                index = 0 if value < self.eta_grid[0] else -1
+                endpoint = math.exp(float(self.log_scale[index]))
+                first = endpoint / float(self.rate(self.log_scale[index]))
+                result = (
+                    endpoint + first * (value - self.eta_grid[index]),
+                    first,
+                    0.0,
+                )
+            else:
+                interval = min(
+                    max(int(numpy.searchsorted(self.eta_grid, value)) - 1, 0),
+                    len(self.eta_grid) - 2,
+                )
+                lower = float(self.log_scale[interval])
+                upper = float(self.log_scale[interval + 1])
+                loga = min(max(float(self.inverse_seed(value)), lower), upper)
+                for _ in range(6):
+                    residual = float(
+                        self.initial_eta + self.integral(loga) - value
+                    )
+                    if residual == 0.0:
+                        break
+                    if residual < 0.0:
+                        lower = loga
+                    else:
+                        upper = loga
+                    updated = loga - residual / float(self.rate(loga))
+                    if not lower <= updated <= upper:
+                        updated = 0.5 * (lower + upper)
+                    if updated == loga:
+                        break
+                    loga = updated
+                tolerance = (
+                    32
+                    * numpy.finfo(float).eps
+                    * max(abs(value), abs(self.initial_eta), 1e-30)
+                )
+                if (
+                    abs(self.initial_eta + self.integral(loga) - value)
+                    > tolerance
+                ):
+                    loga = brentq(
+                        lambda x: self.initial_eta + self.integral(x) - value,
+                        lower,
+                        upper,
+                        xtol=1e-14,
+                    )
+                scale = math.exp(loga)
+                rate = float(self.rate(loga))
+                result = (
+                    scale,
+                    scale / rate,
+                    scale * (rate - self.rate_derivative(loga)) / rate**3,
+                )
+            result = tuple(float(item) for item in result)
+            self._last_sample = (value, result)
+            return result
+        clipped = numpy.clip(eta, self.eta_grid[0], self.eta_grid[-1])
+        intervals = numpy.clip(
+            numpy.searchsorted(self.eta_grid, clipped) - 1,
+            0,
+            len(self.eta_grid) - 2,
+        )
+        lower = self.log_scale[intervals].copy()
+        upper = self.log_scale[intervals + 1].copy()
+        loga = numpy.clip(
+            numpy.asarray(self.inverse_seed(clipped), dtype=float),
+            lower,
+            upper,
+        )
+        for _ in range(6):
+            residual = self.initial_eta + self.integral(loga) - clipped
+            lower = numpy.where(residual < 0, loga, lower)
+            upper = numpy.where(residual > 0, loga, upper)
+            updated = loga - residual / self.rate(loga)
+            loga = numpy.where(
+                (updated >= lower) & (updated <= upper),
+                updated,
+                0.5 * (lower + upper),
+            )
+        residual = numpy.abs(self.initial_eta + self.integral(loga) - clipped)
+        tolerance = (
+            32
+            * numpy.finfo(float).eps
+            * numpy.maximum(
+                numpy.maximum(numpy.abs(clipped), abs(self.initial_eta)), 1e-30
+            )
+        )
+        for index in numpy.flatnonzero(residual > tolerance):
+            target = clipped.flat[index]
+            loga.flat[index] = brentq(
+                lambda x: self.initial_eta + self.integral(x) - target,
+                lower.flat[index],
+                upper.flat[index],
+                xtol=1e-14,
+            )
+        scale = numpy.exp(loga)
+        rate = self.rate(loga)
+        first = scale / rate
+        second = scale * (rate - self.rate_derivative(loga)) / rate**3
+        for index, mask in (
+            (0, eta < self.eta_grid[0]),
+            (-1, eta > self.eta_grid[-1]),
+        ):
+            endpoint = numpy.exp(self.log_scale[index])
+            slope = endpoint / self.rate(self.log_scale[index])
+            scale = numpy.where(
+                mask, endpoint + slope * (eta - self.eta_grid[index]), scale
+            )
+            first = numpy.where(mask, slope, first)
+            second = numpy.where(mask, 0.0, second)
+        return scale, first, second
+
+    def hubble(self, eta):
+        """Return the expansion rate consistent with the time mapping."""
+
+        scale, first, _ = self.values(eta)
+        return _C_LIGHT_KM_S * first / scale**2
+
+
+class _ConformalScale:
+    """Expose the scale factor and its supported derivatives as callables."""
+
+    def __init__(self, mapping, order=0):
+        """Select a derivative of the shared conformal-time mapping."""
+
+        self.mapping = mapping
+        self.order = order
+
+    def __call__(self, eta):
+        """Evaluate the selected scale-factor derivative."""
+
+        return self.mapping.values(eta)[self.order]
+
+    def derivative(self, order=1):
+        """Return the requested conformal-time derivative."""
+
+        order = self.order + order
+        if order not in (0, 1, 2):
+            raise ValueError("conformal scale derivative is unsupported")
+        return _ConformalScale(self.mapping, order)
+
+
 @dataclass(slots=True)
 class _CustomCMBBackgroundData:
     """Background and recombination tables for declared execution."""
@@ -1711,10 +1959,10 @@ class _CustomCMBBackgroundData:
     eta_rec: float
     a_rec: float
     z_rec: float
-    eta_of_a: PchipInterpolator
-    a_of_eta: PchipInterpolator
+    eta_of_a: Callable
+    a_of_eta: _ConformalScale
     z_of_eta: PchipInterpolator
-    H_of_eta: PchipInterpolator
+    H_of_eta: Callable
     chi_of_eta: PchipInterpolator
     da_of_eta: PchipInterpolator
     tau_of_eta: PchipInterpolator
@@ -1858,9 +2106,19 @@ def _background_from_raw_product(product):
             values[name]
         ):
             raise ValueError("durable background scalar is invalid: " + name)
-    values["eta_of_a"] = PchipInterpolator(scale, eta, extrapolate=True)
+    mapping = _ConformalTimeMap(scale, values["H_grid"], eta[0])
+    if not numpy.allclose(mapping.eta_grid, eta, rtol=2e-14, atol=1e-12):
+        raise ValueError("durable conformal-time mapping differs")
+    values["eta_of_a"] = mapping.eta_of_a
     for name, table in _BACKGROUND_INTERPOLATION_FIELDS.items():
-        values[name] = PchipInterpolator(eta, values[table], extrapolate=True)
+        if name == "a_of_eta":
+            values[name] = _ConformalScale(mapping)
+        elif name == "H_of_eta":
+            values[name] = mapping.hubble
+        else:
+            values[name] = PchipInterpolator(
+                eta, values[table], extrapolate=True
+            )
     return _CustomCMBBackgroundData(**values)
 
 
@@ -2694,6 +2952,7 @@ def _custom_cmb_background_cache_key(
             _get_declared_background_section(contract)
         ),
         model_static=(
+            "conformal_time_integral",
             _freeze_for_cache(
                 _background_parameter_values_for_cache(contract)
             ),
@@ -2731,6 +2990,11 @@ def _custom_cmb_spectrum_cache_key(
                 }
             )
         )
+    request_identity = (ell_key, requested_key)
+    if scaled_arithmetic._NORMALIZED_BDF_VERSION is not None:
+        request_identity += (
+            ("normalized_bdf", scaled_arithmetic._NORMALIZED_BDF_VERSION),
+        )
     return cache.RuntimeCacheIdentity(
         contract_static=_freeze_for_cache(
             _contract_structural_cache_view(contract_or_params)
@@ -2741,7 +3005,7 @@ def _custom_cmb_spectrum_cache_key(
                 _contract_dynamic_cache_view(contract_or_params)
             ),
         ),
-        request_specific=(ell_key, requested_key),
+        request_specific=request_identity,
     )
 
 
@@ -2796,6 +3060,11 @@ def _custom_cmb_transfer_cache_key(
                 }
             )
         )
+    request_identity = (ell_key, requested_key)
+    if scaled_arithmetic._NORMALIZED_BDF_VERSION is not None:
+        request_identity += (
+            ("normalized_bdf", scaled_arithmetic._NORMALIZED_BDF_VERSION),
+        )
     return cache.RuntimeCacheIdentity(
         contract_static=_freeze_for_cache(
             _contract_structural_cache_view(contract_or_params)
@@ -2806,7 +3075,7 @@ def _custom_cmb_transfer_cache_key(
                 _contract_transfer_dynamic_cache_view(contract_or_params)
             ),
         ),
-        request_specific=(ell_key, requested_key),
+        request_specific=request_identity,
     )
 
 
@@ -3955,12 +4224,8 @@ def _build_custom_cmb_background_impl(
     early_eta_offset = float(a_grid[0]) / (
         float(physical_params.H0_over_c_Mpc_inv) * math.sqrt(radiation_density)
     )
-    eta_grid = cumulative_trapezoid(
-        _C_LIGHT_KM_S / numpy.maximum(a_grid * a_grid * H_grid, 1.0e-12),
-        a_grid,
-        initial=0.0,
-    )
-    eta_grid = numpy.asarray(eta_grid + early_eta_offset, dtype=float)
+    conformal_time = _ConformalTimeMap(a_grid, H_grid, early_eta_offset)
+    eta_grid = numpy.asarray(conformal_time.eta_grid, dtype=float)
     eta0 = float(eta_grid[-1])
 
     z_asc = z_grid[::-1]
@@ -5243,10 +5508,10 @@ def _build_custom_cmb_background_impl(
         ),
     }
 
-    eta_of_a = PchipInterpolator(a_grid, eta_grid, extrapolate=True)
-    a_of_eta = PchipInterpolator(eta_grid, a_grid, extrapolate=True)
+    eta_of_a = conformal_time.eta_of_a
+    a_of_eta = _ConformalScale(conformal_time)
     z_of_eta = PchipInterpolator(eta_grid, z_grid, extrapolate=True)
-    H_of_eta = PchipInterpolator(eta_grid, H_grid, extrapolate=True)
+    H_of_eta = conformal_time.hubble
     chi_of_eta = PchipInterpolator(eta_grid, chi_grid, extrapolate=True)
     da_of_eta = PchipInterpolator(eta_grid, da_grid, extrapolate=True)
     tau_of_eta = PchipInterpolator(eta_grid, tau_grid, extrapolate=True)

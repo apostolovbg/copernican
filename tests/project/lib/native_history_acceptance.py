@@ -188,10 +188,10 @@ def measure_native_histories(filename, *, refinement=1):
                 name: numpy.interp(
                     eta,
                     history["evolution_eta"],
-                    values,
+                    history["native_context"][name],
                 )
-                for name, values in history["native_context"].items()
-                if name in expected
+                for name in expected
+                if name in history["native_context"]
             }
             chi = reference_background.conformal_time(0) - eta
             expected["polarization_source"] = -native[

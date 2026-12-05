@@ -582,6 +582,83 @@ class ExecutionModuleTestCase(unittest.TestCase):
         self.assertGreater(calls[0][0], raw["numerical"]["k_min"])
         self.assertLess(calls[0][0], raw["numerical"]["k_max"])
 
+    def test_native_pilot_shares_verified_request_spills(self):
+        """The ordinary pilot retains two keys without a second archive."""
+
+        import tempfile
+        from pathlib import Path
+
+        from copernican.lib.likelihoods.cmb.runtime import (
+            evidence,
+            history_store,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        class CaptureComplete(Exception):
+            """Stop after one real native refinement has been captured."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.write_bytes(b"probe")
+            try:
+                history_store.os.link(source, Path(directory) / "link")
+            except (AttributeError, NotImplementedError, OSError):
+                self.skipTest("Temporary filesystem does not support links")
+
+        raw = test_cmb._speedup_contract(
+            test_cmb._declared_scalar_hierarchy_contract()
+        )
+        raw["perturbations"]["accuracy_controls"] = {
+            "adaptive_evolution": {
+                "enabled": True,
+                "minimum_nodes": 32,
+                "maximum_nodes": 1024,
+                "relative_tolerance": 0.02,
+            }
+        }
+        contract = test_cmb._prepare_declared_contract(raw)
+        execution.cache.clear_cmb_caches()
+        self.addCleanup(execution.cache.clear_cmb_caches)
+
+        with (
+            history_store.retain_source_histories(max_bytes=0) as store,
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+        ):
+
+            def observe(kind, products):
+                if kind != "native_refinement":
+                    return
+                self.assertGreater(store.snapshot()["shared_spills"], 0)
+                entries = [
+                    (key, entry)
+                    for key, entry in store._entries.items()
+                    if isinstance(entry, history_store._SpilledSourceHistory)
+                ]
+                pairs = [
+                    (left, right)
+                    for position, left in enumerate(entries)
+                    for right in entries[position + 1 :]
+                    if left[1].path.samefile(right[1].path)
+                ]
+                self.assertTrue(pairs)
+                first, second = (store.get(item[0]) for item in pairs[0])
+                self.assertEqual(set(first), set(second))
+                for name in first:
+                    numpy.testing.assert_array_equal(first[name], second[name])
+                self.assertTrue(products["base"]["evolution_histories"])
+                raise CaptureComplete()
+
+            with (
+                evidence.capture_completed_cmb_products(observe),
+                self.assertRaises(CaptureComplete),
+            ):
+                execution._compute_custom_cmb_spectrum_data_impl(
+                    contract,
+                    (2,),
+                    requested_spectra=("TT",),
+                    performance_timer=execution.PhaseTimer(),
+                )
+
     def test_native_pilot_checks_endpoint_before_admitting_remaining_modes(
         self,
     ):
@@ -621,6 +698,7 @@ class ExecutionModuleTestCase(unittest.TestCase):
         def observe(kind, products):
             if kind == "native_refinement":
                 context["validated_wave"] = float(products["k"])
+                context["comparison"] = products["comparison"]
 
         def compare(*args, **kwargs):
             result = estimate(*args, **kwargs)
@@ -671,6 +749,16 @@ class ExecutionModuleTestCase(unittest.TestCase):
                 )
                 self.assertEqual(
                     caught.exception.evidence["relative_tolerance"], 0.02
+                )
+                self.assertEqual(
+                    context["comparison"]["relative_tolerance"], 0.02
+                )
+                self.assertEqual(
+                    context["comparison"]["relative_scale"],
+                    "history_amplitude",
+                )
+                self.assertIsInstance(
+                    context["comparison"]["feature_eta"], dict
                 )
                 self.assertEqual(
                     caught.exception.evidence["absolute_error_scope"],
@@ -1348,6 +1436,181 @@ class ExecutionModuleTestCase(unittest.TestCase):
                     resumed.transfer_components[name],
                     cold.transfer_components[name],
                 )
+
+    def test_normalized_bdf_version_separates_durable_history_keys(self):
+        """An altered BDF representation must miss previously saved work."""
+
+        import tempfile
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime import scaled_arithmetic
+        from copernican.lib.likelihoods.cmb.runtime.history_store import (
+            retain_source_histories,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        contract = test_cmb._prepare_declared_contract(
+            test_cmb._analytic_signal_contract()
+        )
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        captured = {}
+
+        class NativeKeySeen(BaseException):
+            pass
+
+        def probe(version):
+            found = {}
+
+            def source_key(key):
+                found["source"] = key
+                return None
+
+            def native_key(key):
+                found["native"] = key
+                raise NativeKeySeen()
+
+            execution.cache.clear_cmb_caches()
+            with (
+                mock.patch.object(
+                    scaled_arithmetic,
+                    "_NORMALIZED_BDF_VERSION",
+                    version,
+                    create=True,
+                ),
+                mock.patch.object(
+                    execution.cache,
+                    "get_cmb_source_history",
+                    side_effect=source_key,
+                ),
+                mock.patch.object(
+                    execution.cache,
+                    "get_cmb_evolution_history",
+                    side_effect=native_key,
+                ),
+                self.assertRaises(NativeKeySeen),
+            ):
+                execution._compute_custom_cmb_spectrum_data_impl(
+                    contract,
+                    (20,),
+                    source_probe=(0.001,),
+                    requested_spectra=("TT",),
+                    performance_timer=execution.PhaseTimer(),
+                )
+            return found
+
+        self.addCleanup(execution.cache.clear_cmb_caches)
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                retain_durable_histories(directory, identity, "cases/test"),
+                retain_source_histories(max_bytes=0),
+            ):
+                for version in (None, "scaled-v1", "scaled-v2"):
+                    captured[version] = probe(version)
+                self.assertNotEqual(
+                    captured[None]["source"], captured["scaled-v1"]["source"]
+                )
+                self.assertNotEqual(
+                    captured[None]["native"], captured["scaled-v1"]["native"]
+                )
+                self.assertNotEqual(
+                    captured["scaled-v1"]["source"],
+                    captured["scaled-v2"]["source"],
+                )
+                self.assertNotEqual(
+                    captured["scaled-v1"]["native"],
+                    captured["scaled-v2"]["native"],
+                )
+                source = {"temperature": numpy.array([2.0, 3.0])}
+                execution.cache.set_cmb_source_history(
+                    captured[None]["source"], source
+                )
+                self.assertIsNotNone(
+                    execution.cache.get_cmb_source_history(
+                        captured[None]["source"]
+                    )
+                )
+                self.assertIsNone(
+                    execution.cache.get_cmb_source_history(
+                        captured["scaled-v1"]["source"]
+                    )
+                )
+                eta = numpy.array([0.0, 1.0])
+                state = {"state": numpy.array([1.0, 2.0])}
+                execution.cache.set_cmb_evolution_history(
+                    captured[None]["native"], eta, state
+                )
+                self.assertIsNotNone(
+                    execution.cache.get_cmb_evolution_history(
+                        captured[None]["native"]
+                    )
+                )
+                self.assertIsNone(
+                    execution.cache.get_cmb_evolution_history(
+                        captured["scaled-v1"]["native"]
+                    )
+                )
+
+    def test_bdf_checkpoint_identity_tracks_normalized_algorithm_version(self):
+        """A different normalized algorithm cannot resume old solver state."""
+
+        import tempfile
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime import scaled_arithmetic
+        from copernican.lib.likelihoods.cmb.runtime.history_store import (
+            retain_source_histories,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        contract = test_cmb._prepare_declared_contract(
+            test_cmb._analytic_signal_contract()
+        )
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        checkpoint_keys = []
+
+        class CheckpointSeen(BaseException):
+            pass
+
+        def checkpoint(_store, key):
+            checkpoint_keys.append(key)
+            raise CheckpointSeen()
+
+        self.addCleanup(execution.cache.clear_cmb_caches)
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                retain_durable_histories(directory, identity, "cases/test"),
+                retain_source_histories(max_bytes=0),
+            ):
+                for version in (None, "scaled-v1", "scaled-v2"):
+                    execution.cache.clear_cmb_caches()
+                    with (
+                        mock.patch.object(
+                            scaled_arithmetic,
+                            "_NORMALIZED_BDF_VERSION",
+                            version,
+                        ),
+                        mock.patch.object(
+                            execution, "BDFCheckpoint", side_effect=checkpoint
+                        ),
+                        self.assertRaises(CheckpointSeen),
+                    ):
+                        execution._compute_custom_cmb_spectrum_data_impl(
+                            contract,
+                            (20,),
+                            source_probe=(0.001,),
+                            requested_spectra=("TT",),
+                            performance_timer=execution.PhaseTimer(),
+                        )
+        self.assertEqual(len(checkpoint_keys), 3)
+        self.assertTrue(
+            all(key[0] == "continuous_bdf" for key in checkpoint_keys)
+        )
+        self.assertNotEqual(checkpoint_keys[0][-1], checkpoint_keys[1][-1])
+        self.assertNotEqual(checkpoint_keys[1][-1], checkpoint_keys[2][-1])
 
     def test_make_bdf_checkpoint_reuses_completed_continuous_history(self):
         """A completed BDF mode reuses its native history and sources."""

@@ -1,7 +1,7 @@
 metadata:
   schema_version: 1
   registry_layout: single-root
-  policy_registry_input_hash: b4457e80aecf52143021d1f96e36f100570dc918d4995cc9eff8fd0e82790061
+  policy_registry_input_hash: 0860a51231f0ecdd8e01edeb686eb79fa121c642d5a880b233efae6d603b5f90
 project-governance:
   project_name: copernican
   project_description: A Python toolkit for evaluating cosmological models against
@@ -233,6 +233,8 @@ policies:
       - devcovenant/logs/**
       - devcovenant/registry/runtime/**
       - '*_old.*'
+      - .DS_Store
+      - '**/.DS_Store'
       - .matplotlib-cache/**
       - copernican/rng_minigames/**/ai_settings.yml
       - devcovenant/**
@@ -643,6 +645,8 @@ policies:
         profile_overlays:
           values:
           - '*_old.*'
+          - .DS_Store
+          - '**/.DS_Store'
           - .matplotlib-cache/**
           - copernican/rng_minigames/**/ai_settings.yml
           behavior: append
@@ -651,6 +655,8 @@ policies:
         autogen_overlays:
           values:
           - '*_old.*'
+          - .DS_Store
+          - '**/.DS_Store'
           - .matplotlib-cache/**
           - copernican/rng_minigames/**/ai_settings.yml
           behavior: append
@@ -686,6 +692,8 @@ policies:
           - devcovenant/logs/**
           - devcovenant/registry/runtime/**
           - '*_old.*'
+          - .DS_Store
+          - '**/.DS_Store'
           - .matplotlib-cache/**
           - copernican/rng_minigames/**/ai_settings.yml
           - devcovenant/**
@@ -1702,6 +1710,8 @@ policies:
       - devcovenant/logs/**
       - devcovenant/registry/runtime/**
       - '*_old.*'
+      - .DS_Store
+      - '**/.DS_Store'
       - .matplotlib-cache/**
       - copernican/rng_minigames/**/ai_settings.yml
       - devcovenant/**
@@ -2001,6 +2011,7 @@ policies:
       selector_roles: *id010
       header_doc_globs: *id011
     assets:
+    - '**/.DS_Store'
     - '*.egg-info/**'
     - '*.md'
     - .github/workflows/ci.yml
@@ -15244,6 +15255,7 @@ profiles:
     category: application
     suffixes: []
     ignore_dirs:
+    - .DS_Store
     - copernican/models/cache
     - cache
     - .matplotlib-cache
@@ -15487,6 +15499,8 @@ profiles:
         - =>
       changelog-coverage:
         skipped_globs:
+        - .DS_Store
+        - '**/.DS_Store'
         - .matplotlib-cache/**
         - copernican/rng_minigames/**/ai_settings.yml
       name-clarity:

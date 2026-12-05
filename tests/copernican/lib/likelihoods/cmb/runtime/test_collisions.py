@@ -111,6 +111,169 @@ class CollisionOperatorTestCase(unittest.TestCase):
                 float(numpy.max(abs(wrong_sign - expected))), 0.1
             )
 
+    def test_fast_projection_preserves_momentum_and_forced_slip(self):
+        """An asymmetric drag block has a nonzero slow forcing component."""
+
+        matrix = numpy.array(((-1.0, 1.0), (4.0, -4.0)))
+        forcing = numpy.array((2.0, -1.0))
+        current = numpy.array((0.25, -0.25))
+        result = collisions._solve_declared_fast_collision_target(
+            matrix, forcing, current, 10.0
+        )
+        # Momentum is 4 * photon + baryon = 0.75, and the frozen slip is
+        # (2 - (-1)) / (10 * (1 + 4)) = 0.06.
+        numpy.testing.assert_allclose(
+            result, (0.162, 0.102), rtol=1e-12, atol=1e-14
+        )
+        self.assertAlmostEqual(4.0 * result[0] + result[1], 0.75, places=14)
+        self.assertAlmostEqual(result[0] - result[1], 0.06, places=14)
+
+    def test_batched_fast_projection_respects_state_scaling(self):
+        """Asymmetric, rescaled, full-rank and zero blocks share a batch."""
+
+        matrices = numpy.array(
+            (
+                ((-1.0, 1.0), (4.0, -4.0)),
+                ((-1.0, 1000.0), (0.004, -4.0)),
+                ((-1.0, 0.001), (4000.0, -4.0)),
+                ((-2.0, 0.0), (0.0, -4.0)),
+                ((0.0, 0.0), (0.0, 0.0)),
+            )
+        )
+        forcing = numpy.array(
+            (
+                (2.0, -1.0),
+                (2000.0, -1.0),
+                (0.002, -1.0),
+                (3.0, -5.0),
+                (1.0, 2.0),
+            )
+        )
+        current = numpy.array(
+            (
+                (0.25, -0.25),
+                (250.0, -0.25),
+                (0.00025, -0.25),
+                (0.1, 0.2),
+                (0.5, -0.4),
+            )
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            result = collisions._solve_batched_small_declared_collision_target(
+                matrices,
+                forcing,
+                current,
+                numpy.array((10.0, 10.0, 10.0, 2.0, 5.0)),
+            )
+        self.assertIsNotNone(result)
+        numpy.testing.assert_allclose(
+            result,
+            (
+                (0.162, 0.102),
+                (162.0, 0.102),
+                (0.000162, 0.102),
+                (0.75, -0.625),
+                (0.5, -0.4),
+            ),
+            rtol=1e-11,
+            atol=1e-13,
+        )
+
+    def test_fast_projection_handles_multiple_conserved_modes(self):
+        """The general path retains each invariant and its slow forcing."""
+
+        cases = (
+            (
+                ((-2.0, 1.0, 1.0), (4.0, -2.0, -2.0), (0.0, 0.0, 0.0)),
+                (0.2, -0.4, 0.1),
+                3.0,
+                (271.0 / 480.0, -7.0 / 240.0, 1.1),
+                ((2.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+            ),
+            (
+                ((-1.0, 2.0, 0.0), (1.0, -3.0, 1.0), (0.0, 1.0, -1.0)),
+                (2.0, -1.0, 0.5),
+                10.0,
+                (0.80625, 0.340625, 0.353125),
+                ((1.0, 1.0, 1.0),),
+            ),
+        )
+        current = numpy.array((0.7, -0.3, 1.1))
+        for matrix, forcing, rate, expected, invariants in cases:
+            with self.subTest(matrix=matrix):
+                result = collisions._solve_declared_fast_collision_target(
+                    numpy.array(matrix), numpy.array(forcing), current, rate
+                )
+                numpy.testing.assert_allclose(
+                    result, expected, rtol=1e-12, atol=1e-13
+                )
+                numpy.testing.assert_allclose(
+                    numpy.array(invariants) @ result,
+                    numpy.array(invariants) @ current,
+                    rtol=1e-12,
+                    atol=1e-13,
+                )
+
+    def test_fast_projection_rejects_nonsemisimple_collision_zero(self):
+        """A defective zero mode cannot preserve a finite slow manifold."""
+
+        for matrix in (
+            ((0.0, 1.0), (0.0, 0.0)),
+            ((2.0, -1.0), (4.0, -2.0)),
+        ):
+            with self.subTest(matrix=matrix):
+                with self.assertRaisesRegex(ValueError, "conserved"):
+                    collisions._solve_declared_fast_collision_target(
+                        numpy.array(matrix),
+                        numpy.array((1.0, 1.0)),
+                        numpy.array((0.2, 0.3)),
+                        5.0,
+                    )
+
+    def test_fast_projection_keeps_resolved_slow_collision_eigenvalues(self):
+        """Unequal nonzero collision scales remain in the general solve."""
+
+        matrix = numpy.diag((0.0, -1.0e10, -1.0))
+        result = collisions._solve_declared_fast_collision_target(
+            matrix,
+            numpy.array((1.0, 1.0e10, 1.0)),
+            numpy.array((2.0, 3.0, 4.0)),
+            1.0,
+        )
+        numpy.testing.assert_allclose(
+            result, (2.0, 1.0, 1.0), rtol=1e-12, atol=1e-13
+        )
+
+    def test_block_diagonal_fast_projection_keeps_full_rank_block(self):
+        """The conserved drag block does not change independent damping."""
+
+        matrix = numpy.array(
+            (
+                (-1.0, 1.0, 0.0, 0.0),
+                (4.0, -4.0, 0.0, 0.0),
+                (0.0, 0.0, -2.0, 0.0),
+                (0.0, 0.0, 0.0, -4.0),
+            )
+        )
+        forcing = numpy.array((2.0, -1.0, 15.0, -25.0))
+        current = numpy.array((0.25, -0.25, 0.3, -0.1))
+        expected = (0.162, 0.102, 0.75, -0.625)
+        scalar = collisions._solve_declared_fast_collision_target(
+            matrix, forcing, current, 10.0
+        )
+        batch = collisions._solve_batched_small_declared_collision_target(
+            matrix[numpy.newaxis],
+            forcing[numpy.newaxis],
+            current[numpy.newaxis],
+            numpy.array((10.0,)),
+        )
+        self.assertIsNotNone(batch)
+        numpy.testing.assert_allclose(scalar, expected, rtol=1e-12, atol=1e-13)
+        numpy.testing.assert_allclose(
+            batch[0], expected, rtol=1e-12, atol=1e-13
+        )
+
     def test_batched_collision_overflow_is_handled_without_runtime_warnings(
         self,
     ):
