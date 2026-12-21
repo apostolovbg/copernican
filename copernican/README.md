@@ -2,7 +2,7 @@
 **Doc ID:** README
 **Doc Type:** repo-readme
 **Project Version:** 12.0.26
-**Last Updated:** 2026-12-05
+**Last Updated:** 2026-12-21
 **DevCovenant Version:** 1.0.1b6
 
 <!-- DEVCOV:BEGIN -->
@@ -49,13 +49,18 @@ boundaries are
 documented in
 [`copernican/docs/cmb_solver.md`](copernican/docs/cmb_solver.md).
 
+Full-window, independently matched CCMBS--CAMB scientific acceptance remains
+open. Component checks and preflight do not establish it. Current evolution
+retains full native state histories; large batches use temporary file-backed
+storage, and full requests can require substantial time and disk space.
+
 CCMBS compiles one model-independent source graph before numerical evolution.
 The graph records every declared source, transfer component, radial kernel,
 sector route, and spectrum edge in a digest-addressed runtime envelope.  The
 planner selects phase-aware k and eta resolution from the requested surface;
 source, transfer, and line-of-sight refinements retain their raw arrays and
 reuse evidence.  Scalar, vector, and tensor routes therefore share one
-validated projection contract without model-name dispatch or fabricated
+declared projection contract without model-name dispatch or fabricated
 zero-valued sources.
 
 Explicit stage diagnostics retain native state and source eta grids plus raw
@@ -224,16 +229,59 @@ independently refined RK and BDF histories before late evolution or spectrum
 projection. Singleton groups with scalar-valued equation contexts use the
 compiled scalar RHS directly; vector-valued contexts retain the generated row
 executor.
+Generic native evolution and generated fallback grids honor their resolved
+evolution sample counts and independent refinement overrides. Source-history
+identities distinguish these grids from histories saved by the former path.
+Generated modes in the same wave cohort reuse their physical background grid,
+while wave-dependent time features are still resolved independently.
+Explicit conformal-time features in supported declared expressions receive
+local time nodes independent of the original samples. Native evolution and
+source grids retain those nodes, and continuous BDF steps cannot skip them.
+The interval check covers selected expressions, not the complete state or
+source error. Unsupported explicit expressions are reported in the runtime
+envelope; features hidden in state or background histories are not certified.
+Independent numerical convergence and scientific comparisons remain required.
+Unresolved explicit time features prevent a parity row from being accepted.
+Adaptive continuous evolution compares native states and sources with a
+same-grid BDF solve using tenfold tighter ODE tolerances. Its measured source
+difference enters the observable budget separately from grid error. A
+floating-point limit leaves this comparison unresolved. Passing sampled
+refinements does not establish full-window scientific acceptance. Each
+selected mode needs an extra solve. On a tighter retry, one matching scalar BDF
+reference can be reused after exact input and initial-constraint checks. It
+retains at most one existing temporary trajectory, with resident data limited
+to 16 MiB; other modes and ineligible requests still repeat their solves.
 Extreme subnormal moments can still underflow in continuous BDF evolution.
 The normalized arithmetic and history-retention path is under development
 and is not yet enabled for production solves or scientific acceptance.
+Its initial state scales retain exponents below binary64 range through
+native histories and checkpoint identities. Normalized states and derivatives
+still use binary64, so later underflow and convergence remain unresolved.
+Retained scalar and vector arithmetic keeps large negative exponents from
+wrapping at machine-integer boundaries.
+The retained path can restart a stiff interval from an extended-range state
+without rounding it first; the checkpoint identity includes that state.
+Event scheduling and the production route remain under development.
 Bounded generated-hierarchy source, constraint and end-boundary checks now
 exercise this path. Normalized convergence preserves tiny differences one
 history at a time and reuses shared grid sampling. Source resolution releases
 intermediate graph values after their last declared consumer. Its computed
 graph cache is limited to 16 MiB and recomputes evicted values; native
-diagnostic histories are converted when requested. Normalized BDF versions
-have separate cache identities; full-window memory use remains open.
+diagnostic histories are converted when requested. Large normalized BDF
+trajectories use a temporary mapping, with bounded sampling and checkpoint
+readback. Scratch and checkpoint disk use still grow with trajectory size.
+For supported affine normalized systems, the Jacobian groups unit probes
+using conservative declared dependencies; unsupported graphs keep the full
+probe path. Grouping preserves the existing unit-probe calculation, whose
+cancellation limitations still apply.
+Source-grid state histories use bounded spline and selection blocks; large
+sampled histories and independent raw sink copies use temporary mappings until
+their last consumer releases them. Raw source graphs also retain computed rows
+within a 16 MiB cache and recompute evicted values. Active dependencies,
+individual histories and operating-system file cache remain outside these
+budgets. Raw native diagnostic snapshots still retain their full histories.
+Normalized BDF versions have separate cache identities; full-window memory
+use and scientific acceptance remain open.
 
 Declared CMB validation records the resolved numerical envelope in each run
 manifest. The named final tier requires bounded background, transfer,
@@ -385,8 +433,12 @@ can recompute source comparisons but cannot verify omitted native states.
 `--retain-native-histories` includes full state histories within that limit;
 `--retain-failed-diagnostics` explicitly keeps bounded observations from an
 unsuccessful attempt. `--retain-work-cache` keeps one identity-bound restart
-checkpoint, and other work is recomputed. Without it interruption loses the
-current work. The observation limit excludes checkpoint files, temporary
+checkpoint, and other work is recomputed. On retry, writes are deferred until
+the retained checkpoint has been validated and restored; an interruption
+before reaching it therefore keeps that checkpoint but loses newly recomputed
+work. The completion report records deferred writes and restart status.
+Without retention interruption loses the current work. The observation limit
+excludes checkpoint files, temporary
 writer copies and solver mappings, which can still require substantial disk
 space. Neither option changes the scientific acceptance criteria.
 Background and other refinement comparisons are recomputed from
@@ -441,7 +493,13 @@ required. Shared-native archive keys remain bound to their
 physical and numerical identities. Continuous BDF
 checkpoints preserve the pinned SciPy solver's
 adaptive state, sampled history and reusable factorization, which is verified
-exactly when restored. Sampled output alone is never used to restart BDF.
+exactly when restored. Fresh continuous BDF solves initialize unused SciPy
+difference rows before the first step, avoiding uninitialized workspace reads.
+The initializer is included in the checkpoint's solver identity.
+Resolved time boundaries are also bound to the BDF checkpoint identity.
+RK checkpoints check whether their saved prefix was retired when the next
+checkpoint is due, avoiding a filesystem lookup at every native interval.
+Sampled output alone is never used to restart BDF.
 Background tables are reusable across k-only refinements; their identity
 still includes the actual massive-neutrino momentum grid and parameters.
 Refinement records retain measured absolute errors where available and do
@@ -522,23 +580,20 @@ for both paths. The cached scalar wrapper retains its typed result, raw
 unscaled spectra, request metadata, solver identity, and phase provenance so
 the audit compares solver products rather than plot output.
 The production parity and graph boundary uses the shared
-`canonical_cmb_theory_spectra()` payload is consumed by likelihoods,
+`canonical_cmb_theory_spectra()` payload, consumed by likelihoods,
 diagnostics, and graph rendering. Independent CAMB fixtures retain complete
 raw `C_ell`/`D_ell` surfaces, fixed-point metadata, physical-shape evidence,
 and artifact hashes; cache reports retain request-state and cross-request
 reuse evidence. CMB graphs display typed execution or surface failures when a
 theory cannot produce a valid curve.
-The bounded external CAMB evidence boundary uses the
-test-owned reference builder executes CAMB directly on one exact ell grid for
-the five comparable bundled cosmologies and retains raw `C_ell`/`D_ell`
+The test-owned reference builder executes CAMB directly on an exact ell grid
+for the five comparable bundled cosmologies and retains raw `C_ell`/`D_ell`
 surfaces, contract and numerical-plan digests, and artifact hashes. The
-fail-closed comparator rejects a changed raw surface. Canonical
-CCMBS-versus-CAMB acceptance at the bounded scientific handoff remains
-assigned to Slice Nineteen; CAMB-only rows are never reported as canonical
-parity.
-Slice Fourteen fixes the bounded parity request to the sparse ell grid
-`(2, 20, 100, 200, 500, 800, 1200, 1500, 2000, 2500)` and records the
-per-surface tolerance matrix. `build_cmb_parity_matrix_report()` requires an
+fail-closed comparator rejects a changed raw surface. CAMB-only rows are
+never reported as CCMBS parity. The historical bounded parity request uses
+the sparse ell grid `(2, 20, 100, 200, 500, 800, 1200, 1500, 2000, 2500)`;
+it does not replace the frozen full-window scientific acceptance contract.
+`build_cmb_parity_matrix_report()` requires an
 exact model and declared-surface set, fixture digest, and independent
 refinement decision for every row; missing, extra, or rejected evidence is
 retained as a non-passing decision.
@@ -650,8 +705,11 @@ and massive-neutrino density and pressure when active. The background owner
 `runtime/background.py` integrates conformal time in log scale factor and
 uses its inverse for both the scale factor and expansion rate. The mapping
 keeps the conformal derivative and Hubble rate consistent at solver stages
-and is reconstructed when a durable background is restored. Scalar stages
-share momentum-grid moments between the background and hierarchy only when
+and is reconstructed when a durable background is restored. Scalar Peebles
+recombination evaluates a complex Radau stage product with scalar arithmetic,
+avoiding the observed alignment-dependent differences while retaining the
+original tolerances. Checkpoints still require exact background grids. Scalar
+stages share momentum-grid moments between the background and hierarchy when
 all declared parameters and physical inputs match exactly. Stage context
 caches retain at most 512 recent coordinates per cache and recompute evicted
 values. It integrates baryon drag as opacity divided by
@@ -859,6 +917,10 @@ scale separately from the largest absolute error across all histories.
 `runtime/evolution.py` includes
 collision phase after leaving the declared fast manifold: exact damping alone
 does not make a split, driven collision solution accurate.
+For eligible single-mode affine collision blocks, a forced exponential
+midpoint step reduces RHS work during inactive collision-dominated intervals
+while retaining the original substep schedule. Unsupported or underflowing
+steps use the original split; independent convergence checks remain required.
 Native states use a shape-preserving cubic Hermite interpolant before source
 evaluation. Its stable harmonic slopes retain tiny moments and avoid
 artificial ISW corners caused by differentiating linearly resampled metric
@@ -1070,10 +1132,11 @@ count iterations separately from cumulative walker evaluations. Worker logs
 record runtime preparation duration so expensive startup is distinguishable
 from posterior evaluation. Each CMB proposal logs its parameter vector,
 elapsed time, cache state, effective ell/k/eta grids, phase timings, and work
-units. Worker processes emit a heartbeat every 30 seconds and enforce the
-configurable `cmb_evaluation_timeout_seconds` watchdog (default 300 seconds),
-returning typed incomplete execution evidence instead of blocking an ensemble
-step or converting a timeout into a rejected posterior proposal.
+units. Worker processes emit a heartbeat every 30 seconds. The optional
+`cmb_evaluation_timeout_seconds` worker watchdog defaults to `0` (disabled);
+a positive value requires interval-timer support and marks sampling incomplete
+on expiry, without rejecting the posterior proposal. It applies to worker
+proposals, not serial evaluations.
 CCMBS batched Runge-Kutta heartbeats identify the group's k values for up to
 eight modes, otherwise its k range, and include eta-grid bounds and interval
 count.

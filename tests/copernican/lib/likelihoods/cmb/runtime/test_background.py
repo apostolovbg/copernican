@@ -298,6 +298,75 @@ class BackgroundModuleTestCase(unittest.TestCase):
         self.assertIsNot(refined, original)
         self.assertFalse(numpy.array_equal(original.H_grid, refined.H_grid))
 
+    def test_scalar_recombination_retains_radau_background(self):
+        """The reproducible scalar solver preserves the physical tables."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._speedup_contract(
+            test_cmb._declared_scalar_hierarchy_contract(
+                include_massive_neutrino=True
+            )
+        )
+        contract = test_cmb._prepare_declared_contract(raw)
+        physical = background._resolve_custom_cmb_physical_parameters(contract)
+        numerics = background._CustomCMBNumerics(eta_sample_count=128)
+        original_solve = background.solve_ivp
+
+        def standard_radau(*args, **kwargs):
+            self.assertIs(kwargs["method"], background.ScalarRadau)
+            self.assertEqual(kwargs["rtol"], 1e-6)
+            self.assertEqual(kwargs["atol"], 1e-9)
+            kwargs["method"] = "Radau"
+            return original_solve(*args, **kwargs)
+
+        def repeat_scalar_radau(*args, **kwargs):
+            self.assertIs(kwargs["method"], background.ScalarRadau)
+            first = None
+            for count in range(12):
+                # Vary live allocations around the actual stiff ODE solve.
+                allocation = [numpy.empty(index + 1) for index in range(count)]
+                result = original_solve(*args, **kwargs)
+                self.assertTrue(result.success)
+                if first is None:
+                    first = result
+                else:
+                    numpy.testing.assert_array_equal(result.y, first.y)
+                del allocation
+            return first
+
+        self.addCleanup(cache.clear_cmb_caches)
+        cache.clear_cmb_caches()
+        with mock.patch.object(
+            background, "solve_ivp", side_effect=standard_radau
+        ) as original:
+            expected = background._build_custom_cmb_background_impl(
+                contract, physical, numerics
+            )
+        self.assertEqual(original.call_count, 1)
+        cache.clear_cmb_caches()
+        with mock.patch.object(
+            background, "solve_ivp", side_effect=repeat_scalar_radau
+        ) as stable:
+            actual = background._build_custom_cmb_background_impl(
+                contract, physical, numerics
+            )
+        self.assertEqual(stable.call_count, 1)
+        for name in (
+            "x_e_grid",
+            "tau_grid",
+            "tau_dot_grid",
+            "visibility_grid",
+            "baryon_sound_speed_sq_grid",
+        ):
+            numpy.testing.assert_allclose(
+                getattr(actual, name),
+                getattr(expected, name),
+                rtol=2e-12,
+                atol=1e-18,
+                err_msg=name,
+            )
+
     def test_durable_background_tables_rebuild_actual_interpolators(self):
         """The same raw background can be assessed again after reload."""
 
@@ -506,6 +575,68 @@ class BackgroundModuleTestCase(unittest.TestCase):
             places=12,
         )
 
+    def test_result_cache_keys_separate_evolution_validation_versions(self):
+        """Older grid-only results cannot certify a tolerance-refined solve."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        for section in ("adaptive_evolution", "scalar_evolution_convergence"):
+            contract = test_cmb._analytic_signal_contract()
+            contract["_engine_accuracy_controls"] = {section: {}}
+            for factory in (
+                background._custom_cmb_spectrum_cache_key,
+                background._custom_cmb_transfer_cache_key,
+            ):
+                with self.subTest(section=section, factory=factory.__name__):
+                    with mock.patch.object(
+                        background,
+                        "_evolution_validation_cache_identity",
+                        return_value=None,
+                    ):
+                        legacy = factory(contract, (20,), None, ("TT",))
+                    with mock.patch.object(
+                        background, "_EVOLUTION_VALIDATION_VERSION", 1
+                    ):
+                        old = factory(contract, (20,), None, ("TT",))
+                    with mock.patch.object(
+                        background, "_EVOLUTION_VALIDATION_VERSION", 2
+                    ):
+                        new = factory(contract, (20,), None, ("TT",))
+                    self.assertNotEqual(old, new)
+                    self.assertNotEqual(legacy, old)
+                    contract["_engine_accuracy_controls"][section] = {
+                        "enabled": False
+                    }
+                    with mock.patch.object(
+                        background, "_EVOLUTION_VALIDATION_VERSION", 1
+                    ):
+                        old = factory(contract, (20,), None, ("TT",))
+                    with mock.patch.object(
+                        background, "_EVOLUTION_VALIDATION_VERSION", 2
+                    ):
+                        new = factory(contract, (20,), None, ("TT",))
+                    self.assertEqual(old, new)
+                    contract["_engine_accuracy_controls"][section] = {}
+
+    def test_result_cache_keys_bind_time_feature_algorithm(self):
+        """Changed time control cannot reuse an earlier cached spectrum."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        contract = test_cmb._analytic_signal_contract()
+        for factory in (
+            background._custom_cmb_spectrum_cache_key,
+            background._custom_cmb_transfer_cache_key,
+        ):
+            with self.subTest(factory=factory.__name__):
+                keys = []
+                for version in ("feature-v1", "feature-v2"):
+                    with mock.patch.object(
+                        background, "_DECLARED_TIME_FEATURE_VERSION", version
+                    ):
+                        keys.append(factory(contract, (20,), None, ("TT",)))
+                self.assertNotEqual(*keys)
+
     def test_result_cache_keys_separate_normalized_bdf_versions(self):
         """A different continuous solver must not reuse old spectra."""
 
@@ -529,9 +660,23 @@ class BackgroundModuleTestCase(unittest.TestCase):
                         keys.append(
                             key_factory(contract, (2, 20), None, ("TT",))
                         )
+                with (
+                    mock.patch.object(
+                        scaled_arithmetic,
+                        "_NORMALIZED_BDF_VERSION",
+                        "scaled-v1",
+                    ),
+                    mock.patch.object(
+                        scaled_arithmetic,
+                        "_NORMALIZED_BDF_SCALE_SCHEMA",
+                        "other-schema",
+                    ),
+                ):
+                    keys.append(key_factory(contract, (2, 20), None, ("TT",)))
                 self.assertEqual(keys[0], keys[3])
                 self.assertNotEqual(keys[0], keys[1])
                 self.assertNotEqual(keys[1], keys[2])
+                self.assertNotEqual(keys[1], keys[4])
 
     def test_structural_cache_identity_ignores_model_label(self):
         """Renaming a theory must not duplicate background work."""

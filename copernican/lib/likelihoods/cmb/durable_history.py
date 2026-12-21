@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import struct
 import tempfile
@@ -29,6 +30,7 @@ _ACTIVE = ContextVar("ccmbs_durable_histories", default=None)
 _MAPPED_TILE_CELLS = 2_000_000
 _MAPPED_TILE_COLUMNS = 16
 NORMALIZED_HISTORY_SCALES = "normalized_state_scales"
+NORMALIZED_HISTORY_SCALE_EXPONENTS = "normalized_state_scale_exponents"
 
 
 def _validate_history_vectors(key, products):
@@ -48,11 +50,18 @@ def _validate_history_vectors(key, products):
     native = (
         isinstance(key, tuple) and key and key[0] == "native_evolution_history"
     )
-    normalized = NORMALIZED_HISTORY_SCALES in products
+    scale_fields = {
+        NORMALIZED_HISTORY_SCALES,
+        NORMALIZED_HISTORY_SCALE_EXPONENTS,
+    }
+    present_scales = scale_fields.intersection(products)
+    if present_scales and present_scales != scale_fields:
+        raise ValueError("durable native history scales are incomplete")
+    normalized = bool(present_scales)
     columns = {
         name: values
         for name, values in products.items()
-        if name != NORMALIZED_HISTORY_SCALES
+        if name not in scale_fields
     }
     if not columns or len({values.shape for values in columns.values()}) != 1:
         raise ValueError("durable history payload is invalid")
@@ -68,9 +77,18 @@ def _validate_history_vectors(key, products):
         ):
             raise ValueError("durable native history is invalid")
         if normalized:
+            from .runtime.scaled_arithmetic import decode_scale_exponents
+
             scales = products[NORMALIZED_HISTORY_SCALES]
-            if scales.shape != (len(names),) or numpy.any(scales <= 0.0):
+            if (
+                scales.shape != (len(names),)
+                or numpy.any(scales < 0.5)
+                or numpy.any(scales >= 1.0)
+            ):
                 raise ValueError("durable native history scales are invalid")
+            decode_scale_exponents(
+                products[NORMALIZED_HISTORY_SCALE_EXPONENTS], len(names)
+            )
 
 
 def _add_key_component(digest, value):
@@ -310,6 +328,9 @@ class DurableHistories:
         self.writes = 0
         self.product_hits = 0
         self.product_writes = 0
+        self.restart_pending = None
+        self.restart_restored = False
+        self.deferred_checkpoint_writes = 0
         self._verified_histories = {}
         self._verified_migrations = {}
         self._mapped_history_archives = weakref.WeakKeyDictionary()
@@ -399,6 +420,26 @@ class DurableHistories:
             return False
         state = json.loads(marker.read_text(encoding="utf-8"))
         return (state.get("index") or {}).get("path") == relative
+
+    def _checkpoint_write_allowed(self):
+        """Preserve a previous attempt until its prefix has been restored."""
+
+        if self.restart_pending is None:
+            return True
+        self.deferred_checkpoint_writes += 1
+        if self.deferred_checkpoint_writes == 1:
+            logging.getLogger(__name__).info(
+                "Deferring checkpoint writes until the retained prefix "
+                "has been restored."
+            )
+        return False
+
+    def _checkpoint_restored(self, relative):
+        """Release a protected prefix only after complete validation."""
+
+        if self.restart_pending == relative:
+            self.restart_pending = None
+            self.restart_restored = True
 
     def _discard_inactive_checkpoint(self, stem, kind, key_sha256):
         """Remove an interrupted unpublished checkpoint before retrying it."""
@@ -936,7 +977,10 @@ class DurableHistories:
 
         if self.checkpoint_only:
             return
-        if NORMALIZED_HISTORY_SCALES in products:
+        if (
+            NORMALIZED_HISTORY_SCALES in products
+            or NORMALIZED_HISTORY_SCALE_EXPONENTS in products
+        ):
             _validate_history_vectors(key, products)
 
         stem = self._stem(key)
@@ -1145,12 +1189,20 @@ class RKCheckpoint:
         self.saved_nodes = next_node
         self.restored_intervals = next_node - 1
         self.restored_rk_stages = last_stats.get("rk_stage_count", 0)
+        self.durable._checkpoint_restored(relative)
         return next_node - 1, dict(last_stats)
 
     def record(self, histories, completed_interval, stats):
         """Publish only newly completed nodes when the time budget elapses."""
 
         now = time.monotonic()
+        # A retired prefix only matters once a publication is due. Avoid a
+        # filesystem lookup on every completed native integration interval.
+        if now - self.last_save < self.interval_seconds:
+            return
+        if not self.durable._checkpoint_write_allowed():
+            self.last_save = now
+            return
         if (
             self.durable.checkpoint_only
             and self.entries
@@ -1163,10 +1215,7 @@ class RKCheckpoint:
             self.entries = []
             self.saved_nodes = 0
         stop = int(completed_interval) + 1
-        if (
-            stop <= self.saved_nodes
-            or now - self.last_save < self.interval_seconds
-        ):
+        if stop <= self.saved_nodes:
             return
         if not self.entries:
             self.durable._discard_inactive_checkpoint(
@@ -1233,15 +1282,23 @@ class BDFCheckpoint:
         self.restored_nfev = 0
         self.restored_samples = 0
         self.published_chunks = 0
+        self._restore_ready = False
 
     def due(self):
         """Return whether another accepted step should be persisted."""
 
-        return time.monotonic() - self.last_save >= self.interval_seconds
+        now = time.monotonic()
+        if now - self.last_save < self.interval_seconds:
+            return False
+        if not self.durable._checkpoint_write_allowed():
+            self.last_save = now
+            return False
+        return True
 
     def restore(self, history):
         """Validate an exact prefix and return its latest solver snapshot."""
 
+        self._restore_ready = False
         relative = self.stem + ".bdf-index.json"
         if not self.durable._checkpoint_is_active(relative):
             return None
@@ -1277,7 +1334,10 @@ class BDFCheckpoint:
             ):
                 raise ValueError("BDF checkpoint chunks are not contiguous")
             payload = evidence_assets.read_array_products(
-                self.durable.root, entry["artifact"], materialize=True
+                self.durable.root,
+                entry["artifact"],
+                materialize=True,
+                array_destinations={("history",): history[:, start:stop]},
             )
             if not isinstance(payload, dict):
                 raise ValueError("BDF checkpoint payload differs")
@@ -1291,7 +1351,6 @@ class BDFCheckpoint:
                 or payload.get("stop") != stop
                 or not isinstance(values, numpy.ndarray)
                 or values.shape != (history.shape[0], stop - start)
-                or not numpy.all(numpy.isfinite(values))
                 or not isinstance(state, dict)
             ):
                 raise ValueError("BDF checkpoint payload differs")
@@ -1306,7 +1365,6 @@ class BDFCheckpoint:
                 or state.get("evaluated") != stop
             ):
                 raise ValueError("BDF checkpoint progression is invalid")
-            history[:, start:stop] = values
             next_node, previous_steps, previous_t = stop, steps, epoch
             last_state = state
         self.entries = list(index["chunks"])
@@ -1317,7 +1375,16 @@ class BDFCheckpoint:
             raise ValueError("BDF checkpoint work counters are invalid")
         self.restored_nfev = nfev
         self.restored_samples = next_node
+        self._restore_ready = True
         return last_state
+
+    def confirm_restore(self):
+        """Release the prefix after the solver validates its full snapshot."""
+
+        if not self._restore_ready:
+            raise ValueError("BDF checkpoint has not been restored")
+        self.durable._checkpoint_restored(self.stem + ".bdf-index.json")
+        self._restore_ready = False
 
     def record(self, history, evaluated, state):
         """Atomically publish new samples and one completed solver step."""
@@ -1338,6 +1405,9 @@ class BDFCheckpoint:
         if stop < self.saved_nodes or stop > history.shape[1]:
             raise ValueError("BDF checkpoint sample count is invalid")
         if now - self.last_save < self.interval_seconds:
+            return
+        if not self.durable._checkpoint_write_allowed():
+            self.last_save = now
             return
         if not self.entries:
             self.durable._discard_inactive_checkpoint(
@@ -1472,6 +1542,7 @@ def _checkpoint_lease(store):
                 )
             if state is not None:
                 store._recover_checkpoint_index(state)
+                store.restart_pending = state["index"]["path"]
         else:
             scope = evidence_assets.contained_path(
                 store.root, f"resume/{store.scope}"

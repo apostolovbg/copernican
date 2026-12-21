@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterable, Mapping
 import numpy
 from scipy.integrate import solve_ivp
 from scipy.optimize import least_squares
-from scipy.sparse import csc_matrix
+from scipy.sparse import csc_matrix, issparse
 
 from ....perturbation_contract import (
     _evaluate_compiled_expression_noerr,
@@ -29,7 +29,7 @@ from .background import (
     _physical_runtime_scalars,
     _resolve_declared_background_context,
 )
-from .bdf_checkpoint import integrate_bdf_checkpointed
+from .bdf_checkpoint import _InitializedBDF, integrate_bdf_checkpointed
 from .collisions import (
     _cached_collision_eigendecomposition,
     _CompiledCollisionOperatorRuntime,
@@ -50,15 +50,18 @@ from .equation_kernel import (
     is_affine_state_system,
 )
 from .evolution import (
+    _BoundedRawGraphContext,
     _BoundedScaledGraphContext,
     _build_declared_base_context,
     _compile_batched_row_equation_program,
     _compile_expression_tuple_program,
     _compile_ordered_context_program,
     _compute_tight_coupling_drag,
+    _copy_declared_source_histories,
     _declared_momentum_grid_context,
     _declared_runtime_seed,
     _evaluate_declared_initial_state,
+    _forced_collision_midpoint_step,
     _integrate_batched_rk4,
     _interpolate_declared_histories,
     _NativeScaledContext,
@@ -67,6 +70,7 @@ from .evolution import (
     _resolve_declared_graph_context_ordered,
     _resolve_scaled_graph_context,
     _scalar_einstein_constraint_metrics,
+    _select_normalized_histories,
     _split_collision_phase_scale,
     _tight_coupling_is_active,
     _validate_generated_scalar_initial_constraints,
@@ -80,6 +84,11 @@ from .history_store import (
     allocate_native_history,
     transfer_native_history_row,
     with_native_history_storage,
+)
+from .jacobian_structure import (
+    DeclaredJacobianStructure,
+    compile_declared_jacobian_structure,
+    evaluate_colored_jacobian,
 )
 from .line_of_sight import sample_eta_background_grids
 from .numerical_controls import (
@@ -99,6 +108,12 @@ from .scaled_arithmetic import (
 )
 from .spectrum_projection import _bind_declared_source_histories
 from .stage_background import sample_declared_stage_contexts
+from .time_features import (
+    compile_declared_time_features,
+    refine_declared_time_grid,
+    resolve_declared_time_features,
+    shadowed_time_parameters,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -106,6 +121,7 @@ _LOGGER = logging.getLogger(__name__)
 _SCALAR_SUPERHORIZON_PREFIX_KETA = 5.5e-3
 _SCALAR_INITIAL_SOLVE_NUMERICAL_TOLERANCE = 1.0e-9
 _SCALED_SOURCE_GRAPH_CACHE_BYTES = 16 * 1024 * 1024
+_RAW_SOURCE_GRAPH_CACHE_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -113,20 +129,34 @@ class _NormalizedTrajectory:
     """Keep BDF state samples with their per-coordinate physical scales."""
 
     values: numpy.ndarray
-    scales: numpy.ndarray
+    scales: ScaledArray
 
 
 def _positive_initial_scale(value):
-    """Keep a positive scale for a nonzero unrepresentable drive."""
+    """Keep a positive initial scale without rounding its exponent."""
 
     scaled = abs(ScaledArray.from_value(value))
-    converted = physical_array(scaled)
-    if not numpy.all(numpy.isfinite(converted)):
+    if not numpy.all(numpy.isfinite(scaled.mantissa)):
         raise ValueError("Declared continuous initial scales are non-finite")
-    return numpy.where(
-        (numpy.asarray(scaled.mantissa) != 0.0) & (converted == 0.0),
-        numpy.nextafter(0.0, 1.0),
-        converted,
+    return scaled
+
+
+def _maximum_scaled_scales(left, right):
+    """Select larger nonnegative retained-exponent scales elementwise."""
+
+    first = _positive_initial_scale(left)
+    second = _positive_initial_scale(right)
+    choose = (numpy.asarray(second.mantissa) != 0.0) & (
+        (numpy.asarray(first.mantissa) == 0.0)
+        | (numpy.asarray(second.exponent) > numpy.asarray(first.exponent))
+        | (
+            (numpy.asarray(second.exponent) == numpy.asarray(first.exponent))
+            & (numpy.asarray(second.mantissa) > numpy.asarray(first.mantissa))
+        )
+    )
+    return ScaledArray(
+        numpy.where(choose, second.mantissa, first.mantissa),
+        numpy.where(choose, second.exponent, first.exponent),
     )
 
 
@@ -239,9 +269,10 @@ def _apply_batched_collision_damping(
     states[selected] = moments
 
 
+@with_native_history_storage
 def _integrate_scaled_continuous_history(
     rhs: Callable[..., numpy.ndarray],
-    initial_state: numpy.ndarray,
+    initial_state: numpy.ndarray | ScaledArray,
     eta_values: numpy.ndarray,
     *,
     initial_time_scale: float,
@@ -255,6 +286,8 @@ def _integrate_scaled_continuous_history(
     restore_rhs_calls=None,
     normalized_rhs=None,
     retain_normalized: bool = False,
+    jacobian_structure: DeclaredJacobianStructure | None = None,
+    feature_boundaries: numpy.ndarray | None = None,
 ) -> numpy.ndarray | _NormalizedTrajectory:
     """Integrate declared states with component-scaled stiff error control.
 
@@ -266,46 +299,96 @@ def _integrate_scaled_continuous_history(
     scale, then propagate scales through coupled initially zero states.
     Only unseeded coordinates with no detected initial coupling retain
     unit scale. This avoids unbalanced Jacobians in higher-moment chains.
+    A retained-exponent initial state can restart an event-separated solve
+    without rounding its physical values before scale propagation.
     """
 
     if retain_normalized and normalized_rhs is None:
         raise ValueError("Retaining normalized history requires a scaled RHS")
     initial_rhs_calls = rhs_calls() if rhs_calls is not None else 0
-    initial = numpy.asarray(initial_state, dtype=float)
-    eta = numpy.asarray(eta_values, dtype=float)
     use_scaled_rhs = normalized_rhs is not None and retain_normalized
+    retained_initial = isinstance(initial_state, ScaledArray)
+    if retained_initial and not use_scaled_rhs:
+        raise ValueError(
+            "Retained initial states require a scaled RHS and history"
+        )
+    initial = numpy.asarray(
+        initial_state.mantissa if retained_initial else initial_state,
+        dtype=float,
+    )
+    if retained_initial and not numpy.all(numpy.isfinite(initial)):
+        raise ValueError("Declared retained initial states are non-finite")
+    initial_physical = (
+        ScaledArray.from_value(initial_state) if use_scaled_rhs else None
+    )
+    eta = numpy.asarray(eta_values, dtype=float)
+    if feature_boundaries is not None:
+        feature_boundaries = numpy.asarray(feature_boundaries, dtype=float)
+        if (
+            feature_boundaries.ndim != 1
+            or not numpy.all(numpy.isfinite(feature_boundaries))
+            or numpy.any(numpy.diff(feature_boundaries) <= 0)
+        ):
+            raise ValueError(
+                "Time-feature boundaries must be finite and ordered"
+            )
+        feature_boundaries = feature_boundaries[
+            (feature_boundaries >= eta[0]) & (feature_boundaries <= eta[-1])
+        ]
 
     if use_scaled_rhs:
         if not numpy.isfinite(initial_time_scale) or initial_time_scale <= 0.0:
             raise ValueError(
                 "Declared continuous initial time scale must be positive"
             )
-        initial_drive_scaled = ScaledArray.from_value(
-            normalized_rhs(float(eta[0]), initial, numpy.ones_like(initial))
+        if retained_initial:
+            provisional_scales = ScaledArray(
+                numpy.where(initial != 0.0, numpy.abs(initial), 0.5),
+                numpy.where(initial != 0.0, initial_physical.exponent, 1),
+            )
+            provisional_state = physical_array(
+                initial_physical / provisional_scales
+            )
+            initial_drive_scaled = (
+                ScaledArray.from_value(
+                    normalized_rhs(
+                        float(eta[0]), provisional_state, provisional_scales
+                    )
+                )
+                * provisional_scales
+            )
+        else:
+            initial_drive_scaled = ScaledArray.from_value(
+                normalized_rhs(
+                    float(eta[0]), initial, numpy.ones_like(initial)
+                )
+            )
+        scales = _maximum_scaled_scales(
+            initial_physical, initial_drive_scaled * initial_time_scale
         )
-        initial_drive = _positive_initial_scale(initial_drive_scaled)
-        initial_driven_scales = _positive_initial_scale(
-            initial_drive_scaled * initial_time_scale
-        )
-    else:
-        initial_drive = numpy.asarray(rhs(float(eta[0]), initial), dtype=float)
-        initial_driven_scales = float(initial_time_scale) * numpy.abs(
-            initial_drive
-        )
-    scales = numpy.maximum(
-        numpy.abs(initial),
-        initial_driven_scales,
-    )
-    pending = list(numpy.flatnonzero(scales > 0.0))
-    while pending and numpy.any(scales == 0.0):
-        unresolved = scales == 0.0
-        driven_scales = numpy.zeros_like(scales)
-        if use_scaled_rhs:
-            probe_scales = numpy.where(scales > 0.0, scales, 1.0)
-            normalized_initial = initial / probe_scales
-            origin = ScaledArray.from_value(
-                normalized_rhs(float(eta[0]), normalized_initial, probe_scales)
-            ) * ScaledArray(probe_scales)
+        pending = list(numpy.flatnonzero(scales.mantissa != 0.0))
+        while pending and numpy.any(scales.mantissa == 0.0):
+            unresolved = scales.mantissa == 0.0
+            probe_scales = ScaledArray(
+                numpy.where(unresolved, 0.5, scales.mantissa),
+                numpy.where(unresolved, 1, scales.exponent),
+            )
+            normalized_initial = physical_array(
+                initial_physical / probe_scales
+            )
+            if numpy.any((initial != 0.0) & (normalized_initial == 0.0)):
+                raise ValueError(
+                    "Declared normalized initial state underflowed"
+                )
+            origin = (
+                ScaledArray.from_value(
+                    normalized_rhs(
+                        float(eta[0]), normalized_initial, probe_scales
+                    )
+                )
+                * probe_scales
+            )
+            driven_scales = ScaledArray(numpy.zeros_like(initial))
             for first in range(0, len(pending), 48):
                 selected = pending[first : first + 48]
                 probes = numpy.repeat(
@@ -313,47 +396,84 @@ def _integrate_scaled_continuous_history(
                 )
                 for column, index in enumerate(selected):
                     probes[index, column] += math.copysign(1.0, initial[index])
-                response = ScaledArray.from_value(
-                    normalized_rhs(float(eta[0]), probes, probe_scales)
-                ) * ScaledArray(probe_scales[:, None])
+                response = (
+                    ScaledArray.from_value(
+                        normalized_rhs(float(eta[0]), probes, probe_scales)
+                    )
+                    * probe_scales[:, None]
+                )
                 difference = (response - origin[:, None]) * float(
                     initial_time_scale
                 )
-                driven_scales = numpy.maximum(
-                    driven_scales,
-                    numpy.max(_positive_initial_scale(difference), axis=1),
-                )
-        elif affine_system and vectorized_rhs is not None:
-            probes = numpy.repeat(initial[:, None], len(pending), axis=1)
-            for column, index in enumerate(pending):
-                probes[index, column] += math.copysign(
-                    scales[index], initial[index]
-                )
-            responses = numpy.asarray(
-                vectorized_rhs(float(eta[0]), probes), dtype=float
+                for column in range(len(selected)):
+                    driven_scales = _maximum_scaled_scales(
+                        driven_scales, difference[:, column]
+                    )
+            discovered = unresolved & (driven_scales.mantissa != 0.0)
+            scales = ScaledArray(
+                numpy.where(
+                    discovered, driven_scales.mantissa, scales.mantissa
+                ),
+                numpy.where(
+                    discovered, driven_scales.exponent, scales.exponent
+                ),
             )
-            driven_scales = numpy.max(
-                float(initial_time_scale)
-                * abs(responses - initial_drive[:, None]),
-                axis=1,
+            pending = list(numpy.flatnonzero(discovered))
+        unresolved = scales.mantissa == 0.0
+        scales = ScaledArray(
+            numpy.where(unresolved, 0.5, scales.mantissa),
+            numpy.where(unresolved, 1, scales.exponent),
+        )
+        normalized_initial = physical_array(initial_physical / scales)
+        if numpy.any((initial != 0.0) & (normalized_initial == 0.0)):
+            raise ValueError("Declared normalized initial state underflowed")
+    else:
+        initial_drive = numpy.asarray(rhs(float(eta[0]), initial), dtype=float)
+        initial_driven_scales = float(initial_time_scale) * numpy.abs(
+            initial_drive
+        )
+        scales = numpy.maximum(numpy.abs(initial), initial_driven_scales)
+        pending = list(numpy.flatnonzero(scales > 0.0))
+        while pending and numpy.any(scales == 0.0):
+            unresolved = scales == 0.0
+            driven_scales = numpy.zeros_like(scales)
+            if affine_system and vectorized_rhs is not None:
+                probes = numpy.repeat(initial[:, None], len(pending), axis=1)
+                for column, index in enumerate(pending):
+                    probes[index, column] += math.copysign(
+                        scales[index], initial[index]
+                    )
+                responses = numpy.asarray(
+                    vectorized_rhs(float(eta[0]), probes), dtype=float
+                )
+                driven_scales = numpy.max(
+                    float(initial_time_scale)
+                    * abs(responses - initial_drive[:, None]),
+                    axis=1,
+                )
+            else:
+                for index in pending:
+                    probe = initial.copy()
+                    probe[index] += math.copysign(
+                        scales[index], initial[index]
+                    )
+                    response = numpy.asarray(
+                        rhs(float(eta[0]), probe), dtype=float
+                    )
+                    driven_scales = numpy.maximum(
+                        driven_scales,
+                        float(initial_time_scale)
+                        * abs(response - initial_drive),
+                    )
+            discovered = unresolved & (driven_scales > 0.0)
+            scales[discovered] = driven_scales[discovered]
+            pending = list(numpy.flatnonzero(discovered))
+        if not numpy.all(numpy.isfinite(scales)):
+            raise ValueError(
+                "Declared continuous initial scales are non-finite"
             )
-        else:
-            for index in pending:
-                probe = initial.copy()
-                probe[index] += math.copysign(scales[index], initial[index])
-                response = numpy.asarray(
-                    rhs(float(eta[0]), probe), dtype=float
-                )
-                driven_scales = numpy.maximum(
-                    driven_scales,
-                    float(initial_time_scale) * abs(response - initial_drive),
-                )
-        discovered = unresolved & (driven_scales > 0.0)
-        scales[discovered] = driven_scales[discovered]
-        pending = list(numpy.flatnonzero(discovered))
-    if not numpy.all(numpy.isfinite(scales)):
-        raise ValueError("Declared continuous initial scales are non-finite")
-    scales = numpy.where(scales > 0.0, scales, 1.0)
+        scales = numpy.where(scales > 0.0, scales, 1.0)
+        normalized_initial = initial / scales
 
     def scaled_rhs(
         eta_value: float,
@@ -391,6 +511,13 @@ def _integrate_scaled_continuous_history(
             and normalized_rhs is not None
             and retain_normalized
         ):
+            if (
+                jacobian_structure is not None
+                and jacobian_structure.state_count == initial.size
+            ):
+                return evaluate_colored_jacobian(
+                    scaled_rhs, eta_value, jacobian_structure
+                )
             # Keep probe storage bounded while evaluating the same graph in
             # normalized coordinates, without flushing physical operands.
             origin = scaled_rhs(eta_value, numpy.zeros(initial.size))
@@ -454,12 +581,21 @@ def _integrate_scaled_continuous_history(
         nonlocal use_sparse_jacobian
         matrix = scaled_jacobian(eta_value, scaled_state)
         if use_sparse_jacobian is None:
-            use_sparse_jacobian = numpy.count_nonzero(matrix) * 4 < matrix.size
+            if issparse(matrix):
+                use_sparse_jacobian = (
+                    matrix.nnz * 4 < matrix.shape[0] * matrix.shape[1]
+                )
+            else:
+                use_sparse_jacobian = (
+                    numpy.count_nonzero(matrix) * 4 < matrix.size
+                )
+        if issparse(matrix):
+            return matrix if use_sparse_jacobian else matrix.toarray()
         return csc_matrix(matrix) if use_sparse_jacobian else matrix
 
     checkpoint = (
         checkpoint_factory(
-            initial,
+            initial_physical if retained_initial else initial,
             eta,
             scales,
             rtol,
@@ -467,20 +603,29 @@ def _integrate_scaled_continuous_history(
             affine_system,
             vectorized_rhs is not None,
             normalized_rhs is not None and retain_normalized,
+            feature_boundaries,
         )
         if method == "BDF" and checkpoint_factory is not None
         else None
     )
-    if checkpoint is None:
+    if checkpoint is None and not (retain_normalized and method == "BDF"):
+        if method != "BDF" and feature_boundaries is not None:
+            raise ValueError("Time-feature boundaries require BDF evolution")
+        feature_options = (
+            {"feature_boundaries": feature_boundaries}
+            if method == "BDF"
+            else {}
+        )
         solution = solve_ivp(
             scaled_rhs,
             (float(eta[0]), float(eta[-1])),
-            initial / scales,
-            method=method,
+            normalized_initial,
+            method=_InitializedBDF if method == "BDF" else method,
             jac=solver_jacobian,
             t_eval=eta,
             rtol=float(rtol),
             atol=float(atol),
+            **feature_options,
         )
         if not solution.success:
             raise ValueError(
@@ -498,17 +643,25 @@ def _integrate_scaled_continuous_history(
             scaled_rhs,
             solver_jacobian,
             eta,
-            initial / scales,
+            normalized_initial,
             rtol=rtol,
             atol=atol,
             checkpoint=checkpoint,
             rhs_calls=rhs_calls,
             restore_rhs_calls=restore_rhs_calls,
             initial_rhs_calls=initial_rhs_calls,
+            retain_native_history=retain_normalized,
+            feature_boundaries=feature_boundaries,
         )
     if retain_normalized:
-        if not numpy.all(numpy.isfinite(normalized)):
-            raise ValueError("Declared normalized evolution must be finite")
+        batch = max(1, 1_000_000 // max(1, normalized.shape[0]))
+        for start in range(0, normalized.shape[1], batch):
+            if not numpy.all(
+                numpy.isfinite(normalized[:, start : start + batch])
+            ):
+                raise ValueError(
+                    "Declared normalized evolution must be finite"
+                )
         return _NormalizedTrajectory(normalized, scales)
     history = numpy.asarray(normalized * scales[:, numpy.newaxis], dtype=float)
     if not numpy.all(numpy.isfinite(history)):
@@ -621,6 +774,7 @@ class DeclaredModeEvolutionInputs:
     source_coordinate_rate_histories: Any
     source_declared_background_histories: Any
     source_grids: Any
+    source_history_cache_key: Any
     source_history_cache_prefix: Any
     source_history_max_abs: Any
     source_history_max_abs_by_k: Any
@@ -652,6 +806,8 @@ class DeclaredModeEvolutionRuntime:
     mode_grids_for_k: Callable[..., Any]
     history_capture_k_values: set[float]
     resample_mode_history: Callable[..., Any]
+    revalidate_retry_initial_state: Callable[..., bool]
+    scalar_bdf_primary_only: bool
 
 
 def build_declared_mode_evolution(
@@ -716,7 +872,8 @@ def build_declared_mode_evolution(
     scalar_rhs_calls = 0
     scalar_work_scope = "scalar_preflight"
     history_capture_k_values: set[float] = set()
-    mode_grid_cache: dict[tuple[float, int | None], Any] = {}
+    mode_grid_cache: dict[tuple[Any, ...], Any] = {}
+    base_mode_grid_cache: dict[tuple[Any, ...], Any] = {}
     coupling_transition_nodes: numpy.ndarray | None = None
     scalar_background_context_cache = inputs.scalar_background_context_cache
     scheduled_background_contexts = None
@@ -744,6 +901,7 @@ def build_declared_mode_evolution(
         inputs.source_declared_background_histories
     )
     source_grids = inputs.source_grids
+    source_history_cache_key = inputs.source_history_cache_key
     source_history_cache_prefix = inputs.source_history_cache_prefix
     source_history_max_abs = inputs.source_history_max_abs
     source_history_max_abs_by_k = inputs.source_history_max_abs_by_k
@@ -766,6 +924,97 @@ def build_declared_mode_evolution(
         inputs.state_history_polarization_ratio_by_k
     )
     transfer_component_observables = inputs.transfer_component_observables
+
+    feature_parameters = dict(source_parameters)
+    for name, value in physical_runtime_scalars.items():
+        feature_parameters.setdefault(name, value)
+    feature_shadowed = shadowed_time_parameters(
+        contract_or_params,
+        feature_parameters,
+        source_grids,
+        source_declared_background_histories,
+        source_coordinate_rate_histories,
+        state_context_names,
+    )
+    collision_features = tuple(
+        expression
+        for collision in split_collision_runtimes
+        for expression in (
+            collision.rate_expression,
+            *(item for row in collision.matrix for item in row),
+            collision.damping_coefficient,
+        )
+        if expression is not None
+    )
+    time_features = compile_declared_time_features(
+        execution_plan,
+        feature_parameters,
+        shadowed=feature_shadowed,
+        include_sources=False,
+        extra_roots=collision_features,
+    )
+    time_feature_cache: dict[tuple[float, float, float], numpy.ndarray] = {}
+
+    def time_boundaries(k_value, eta):
+        """Resolve explicit time carriers on this mode's physical interval."""
+
+        if not time_features.expressions and not time_features.unsupported:
+            return numpy.empty(0, dtype=float)
+        grid = numpy.asarray(eta, dtype=float)
+        key = (
+            float(k_value) if time_features.depends_on_k else 0.0,
+            float(grid[0]),
+            float(grid[-1]),
+        )
+        if key not in time_feature_cache:
+            parameters = dict(feature_parameters)
+            parameters["k"] = float(k_value)
+            nodes, unresolved = resolve_declared_time_features(
+                time_features,
+                key[1],
+                key[2],
+                parameters,
+                float(adaptive_controls.evolution_relative_tolerance) / 4,
+            )
+            if unresolved:
+                previous = runtime_envelope.get(
+                    "unresolved_explicit_time_features", ()
+                )
+                runtime_envelope["unresolved_explicit_time_features"] = tuple(
+                    sorted(set(previous) | set(unresolved))
+                )
+            time_feature_cache[key] = nodes[1:-1]
+        return time_feature_cache[key]
+
+    def with_time_boundaries(sampled, k_value):
+        """Keep resolved feature nodes in the actual native mode grid."""
+
+        grid = numpy.asarray(sampled[0]["eta"], dtype=float)
+        nodes = time_boundaries(k_value, grid)
+        parameters = dict(feature_parameters)
+        parameters["k"] = float(k_value)
+        augmented, unresolved = refine_declared_time_grid(
+            time_features,
+            grid,
+            parameters,
+            float(adaptive_controls.evolution_relative_tolerance) / 4,
+            nodes,
+        )
+        if unresolved:
+            previous = runtime_envelope.get(
+                "unresolved_explicit_time_features", ()
+            )
+            runtime_envelope["unresolved_explicit_time_features"] = tuple(
+                sorted(set(previous) | set(unresolved))
+            )
+        if augmented.size == grid.size:
+            return sampled
+        return sample_eta_background_grids(
+            augmented,
+            background=background,
+            physical_params=physical_params,
+            contract_or_params=contract_or_params,
+        )
 
     continuous_collision_control = declared_accuracy_controls.get(
         "continuous_collision_solver"
@@ -1731,31 +1980,6 @@ def build_declared_mode_evolution(
     ]:
         """Return the evolution grids used for one Fourier mode."""
 
-        if not generated_scalar_hierarchy:
-            if evolution_sample_count_override is not None:
-                requested_samples = int(evolution_sample_count_override)
-                eta_grid = numpy.asarray(source_grids["eta"], dtype=float)
-                if eta_grid.size <= requested_samples:
-                    eta_grid = _densify_eta_grid(
-                        eta_grid,
-                        minimum_samples=requested_samples,
-                    )
-                else:
-                    eta_grid = _limit_eta_grid(
-                        eta_grid,
-                        maximum_samples=requested_samples,
-                    )
-                return sample_eta_background_grids(
-                    eta_grid,
-                    background=background,
-                    physical_params=physical_params,
-                    contract_or_params=contract_or_params,
-                )
-            return (
-                source_grids,
-                source_declared_background_histories,
-                source_coordinate_rate_histories,
-            )
         initial_families = tuple(
             str(name)
             for name in manifest_summary.get(
@@ -1763,18 +1987,44 @@ def build_declared_mode_evolution(
                 (),
             )
         )
-        if "adiabatic_scalar" not in initial_families:
-            return (
-                source_grids,
-                source_declared_background_histories,
-                source_coordinate_rate_histories,
-            )
         abs_k = abs(float(k_value))
-        if not numpy.isfinite(abs_k) or abs_k <= 1.0e-12:
-            return (
-                source_grids,
-                source_declared_background_histories,
-                source_coordinate_rate_histories,
+        if (
+            not generated_scalar_hierarchy
+            or "adiabatic_scalar" not in initial_families
+            or not numpy.isfinite(abs_k)
+            or abs_k <= 1.0e-12
+        ):
+            requested_samples = (
+                evolution_sample_count_override
+                if evolution_sample_count_override is not None
+                else numerics.evolution_eta_sample_count
+            )
+            eta_grid = numpy.asarray(source_grids["eta"], dtype=float)
+            if requested_samples is None or eta_grid.size == requested_samples:
+                return with_time_boundaries(
+                    (
+                        source_grids,
+                        source_declared_background_histories,
+                        source_coordinate_rate_histories,
+                    ),
+                    k_value,
+                )
+            if eta_grid.size < int(requested_samples):
+                eta_grid = _densify_eta_grid(
+                    eta_grid, minimum_samples=int(requested_samples)
+                )
+            else:
+                eta_grid = _limit_eta_grid(
+                    eta_grid, maximum_samples=int(requested_samples)
+                )
+            return with_time_boundaries(
+                sample_eta_background_grids(
+                    eta_grid,
+                    background=background,
+                    physical_params=physical_params,
+                    contract_or_params=contract_or_params,
+                ),
+                k_value,
             )
         source_eta_start = float(source_grids["eta"][0])
 
@@ -1794,7 +2044,12 @@ def build_declared_mode_evolution(
             if shared_generated_mode_grids_enabled
             else abs_k
         )
-        mode_grid_key = (maximum_mode_k, evolution_sample_count_override)
+        mode_grid_key = (
+            maximum_mode_k,
+            evolution_sample_count_override,
+            float(k_value) if time_features.depends_on_k else None,
+        )
+        base_mode_grid_key = (maximum_mode_k, evolution_sample_count_override)
 
         nonlocal shared_generated_mode_grids
         nonlocal coupling_transition_nodes
@@ -1803,6 +2058,17 @@ def build_declared_mode_evolution(
             and mode_grid_key in mode_grid_cache
         ):
             return mode_grid_cache[mode_grid_key]
+        if (
+            shared_generated_mode_grids_enabled
+            and base_mode_grid_key in base_mode_grid_cache
+        ):
+            sampled_mode_grids = with_time_boundaries(
+                base_mode_grid_cache[base_mode_grid_key], k_value
+            )
+            mode_grid_cache[mode_grid_key] = sampled_mode_grids
+            if evolution_sample_count_override is None:
+                shared_generated_mode_grids = sampled_mode_grids
+            return sampled_mode_grids
         if (
             adaptive_controls.evolution_enabled
             and coupling_transition_nodes is None
@@ -2141,6 +2407,11 @@ def build_declared_mode_evolution(
                 contract_or_params=contract_or_params,
             )
             if shared_generated_mode_grids_enabled:
+                base_mode_grid_cache[base_mode_grid_key] = sampled_mode_grids
+            sampled_mode_grids = with_time_boundaries(
+                sampled_mode_grids, k_value
+            )
+            if shared_generated_mode_grids_enabled:
                 shared_generated_mode_grids = sampled_mode_grids
                 mode_grid_cache[mode_grid_key] = sampled_mode_grids
             return sampled_mode_grids
@@ -2171,6 +2442,9 @@ def build_declared_mode_evolution(
             physical_params=physical_params,
             contract_or_params=contract_or_params,
         )
+        if shared_generated_mode_grids_enabled:
+            base_mode_grid_cache[base_mode_grid_key] = sampled_mode_grids
+        sampled_mode_grids = with_time_boundaries(sampled_mode_grids, k_value)
         if (
             shared_generated_mode_grids_enabled
             and evolution_sample_count_override is None
@@ -2317,7 +2591,7 @@ def build_declared_mode_evolution(
         include_states: bool = True,
         required_names: set[str] | None = None,
         retain_source_values: bool = False,
-    ) -> dict[str, Any]:
+    ) -> Mapping[str, Any]:
         """Return the array-valued expression environment for one mode."""
 
         context_grids = (
@@ -2437,6 +2711,13 @@ def build_declared_mode_evolution(
             context["Phi_history_tau"] = _nonuniform_gradient(
                 numpy.asarray(histories["Phi"], dtype=float),
                 numpy.asarray(active_grids["eta"], dtype=float),
+            )
+        if retain_source_values:
+            context = _BoundedRawGraphContext(
+                context,
+                execution_plan,
+                numpy.asarray(active_grids["eta"], dtype=float),
+                cache_bytes=_RAW_SOURCE_GRAPH_CACHE_BYTES,
             )
         return _resolve_declared_graph_context(
             context,
@@ -2880,8 +3161,9 @@ def build_declared_mode_evolution(
             cache_token=(int(step_index), float(blend)),
             resolve_graph=False,
         )
-        physical = ScaledArray(values) * ScaledArray(
-            numpy.asarray(scales, dtype=float)[:, numpy.newaxis]
+        physical = (
+            ScaledArray(values)
+            * ScaledArray.from_value(scales)[:, numpy.newaxis]
         )
         suppressed = {
             output_name: 0.0
@@ -2987,9 +3269,7 @@ def build_declared_mode_evolution(
                             )
                         derivative.mantissa[index] = result.mantissa
                         derivative.exponent[index] = result.exponent
-        result = derivative / ScaledArray(
-            numpy.asarray(scales, dtype=float)[:, numpy.newaxis]
-        )
+        result = derivative / ScaledArray.from_value(scales)[:, numpy.newaxis]
         if not numpy.all(numpy.isfinite(result.mantissa)):
             raise ValueError(
                 "Declared scaled evolution produced non-finite states"
@@ -3110,6 +3390,31 @@ def build_declared_mode_evolution(
         and not requires_continuous_collisions
         and "ppf_transition_factor" not in state_dependent_names
     )
+
+    def _batch_capable(mode_count: int) -> bool:
+        """Use the same routing test for execution and retry ownership."""
+
+        return _can_batch_declared_evolution(
+            generated_scalar_hierarchy=generated_scalar_hierarchy,
+            shared_mode_grids_enabled=shared_generated_mode_grids_enabled,
+            mode_count=mode_count,
+            has_momentum_runtimes=bool(momentum_runtimes),
+            has_end_boundaries=bool(execution_plan.end_condition_entries),
+            adaptive_evolution_enabled=adaptive_controls.evolution_enabled,
+            adaptive_source_enabled=adaptive_controls.source_enabled,
+            adaptive_transfer_enabled=adaptive_controls.transfer_enabled,
+            adaptive_projection_enabled=adaptive_controls.projection_enabled,
+            adaptive_k_enabled=adaptive_k_enabled,
+            continuous_collision_solver=(
+                continuous_collision_solver and not ppf_batch_enabled
+            ),
+            has_declared_collision_operators=bool(
+                getattr(perturbation_data, "collision_operators", {})
+            ),
+            state_slots=runtime_spec.state_slots,
+            collision_runtimes=split_collision_runtimes,
+        )
+
     collision_phase_history_cache = {}
     collision_k_names = {"k"}
     for step in state_independent_value_steps:
@@ -3170,7 +3475,7 @@ def build_declared_mode_evolution(
     )
 
     def _prepare_mode_initial_state(
-        mode_k_value: float,
+        mode_k_value: float, *, use_cache: bool = True
     ) -> tuple[
         numpy.ndarray,
         tuple[tuple[str, str, int], ...],
@@ -3197,7 +3502,11 @@ def build_declared_mode_evolution(
             float(initial_eta),
             int(len(runtime_spec.state_slots)),
         )
-        if not diagnostic_source_audit and not stage_diagnostic_k_values:
+        if (
+            use_cache
+            and not diagnostic_source_audit
+            and not stage_diagnostic_k_values
+        ):
             cached_initial = cache.get_cmb_initial_state(initial_cache_key)
             if cached_initial is not None:
                 initial_state_cache_hits += 1
@@ -3352,6 +3661,53 @@ def build_declared_mode_evolution(
                 ),
             )
         return state, assigned_targets, initial_diagnostics
+
+    def _revalidate_retry_initial_state(mode_k_value, expected) -> bool:
+        """Recheck initial constraints before reusing a trajectory."""
+
+        nonlocal active_grids
+        nonlocal active_declared_background_histories
+        nonlocal active_coordinate_rate_histories
+        nonlocal scalar_base_context_cache
+        nonlocal scalar_background_context_cache
+        nonlocal active_k_value
+        retained = (
+            active_grids,
+            active_declared_background_histories,
+            active_coordinate_rate_histories,
+            scalar_base_context_cache,
+            scalar_background_context_cache,
+            active_k_value,
+        )
+        try:
+            (
+                active_grids,
+                active_declared_background_histories,
+                active_coordinate_rate_histories,
+            ) = _mode_grids_for_k(float(mode_k_value))
+            scalar_base_context_cache = cache._StageContextCache()
+            scalar_background_context_cache = cache._StageContextCache()
+            active_k_value = float(mode_k_value)
+            state, _, _ = _prepare_mode_initial_state(
+                float(mode_k_value), use_cache=False
+            )
+            expected = numpy.asarray(expected)
+            return bool(
+                state.dtype == expected.dtype
+                and state.shape == expected.shape
+                and numpy.array_equal(
+                    state.view(numpy.uint8), expected.view(numpy.uint8)
+                )
+            )
+        finally:
+            (
+                active_grids,
+                active_declared_background_histories,
+                active_coordinate_rate_histories,
+                scalar_base_context_cache,
+                scalar_background_context_cache,
+                active_k_value,
+            ) = retained
 
     scalar_initial_constraint_preflight: dict[str, Any] = {
         "performed": False,
@@ -3784,20 +4140,13 @@ def build_declared_mode_evolution(
                 for name, values in source_coordinate_rate_histories.items()
             }
             if isinstance(source_histories, NormalizedHistories):
-                evaluation_histories = NormalizedHistories(
-                    {
-                        name: history[indices]
-                        for name, history in (
-                            source_histories.normalized.items()
-                        )
-                    },
-                    source_histories.scales,
+                evaluation_histories = _select_normalized_histories(
+                    source_histories, indices
                 )
             else:
-                evaluation_histories = {
-                    name: numpy.asarray(history, dtype=float)[indices]
-                    for name, history in source_histories.items()
-                }
+                evaluation_histories = _copy_declared_source_histories(
+                    source_histories, indices
+                )
         raw_evaluation_histories = (
             evaluation_histories
             if isinstance(evaluation_histories, NormalizedHistories)
@@ -3825,7 +4174,12 @@ def build_declared_mode_evolution(
             raw_conservation_context = (
                 ScaledContext(raw_array_context, cache_base=False)
                 if isinstance(raw_array_context, ScaledContext)
-                else dict(raw_array_context)
+                else _BoundedRawGraphContext(
+                    raw_array_context,
+                    execution_plan,
+                    active_grids["eta"],
+                    cache_bytes=_RAW_SOURCE_GRAPH_CACHE_BYTES,
+                )
             )
             raw_conservation_context.update(raw_source_arrays)
             if isinstance(raw_conservation_context, ScaledContext):
@@ -3873,7 +4227,12 @@ def build_declared_mode_evolution(
         conservation_context = (
             ScaledContext(array_context, cache_base=False)
             if isinstance(array_context, ScaledContext)
-            else dict(array_context)
+            else _BoundedRawGraphContext(
+                array_context,
+                execution_plan,
+                active_grids["eta"],
+                cache_bytes=_RAW_SOURCE_GRAPH_CACHE_BYTES,
+            )
         )
         conservation_context.update(source_arrays)
         if isinstance(conservation_context, ScaledContext):
@@ -3973,7 +4332,12 @@ def build_declared_mode_evolution(
                     retained_names=source_context_retained_names,
                 )
             else:
-                diagnostic_context = dict(diagnostic_context)
+                diagnostic_context = _BoundedRawGraphContext(
+                    diagnostic_context,
+                    execution_plan,
+                    active_grids["eta"],
+                    cache_bytes=_RAW_SOURCE_GRAPH_CACHE_BYTES,
+                )
                 diagnostic_context.update(diagnostic_source_arrays)
                 diagnostic_context = _resolve_declared_graph_context(
                     diagnostic_context,
@@ -4238,6 +4602,8 @@ def build_declared_mode_evolution(
         k_value: float,
         *,
         evolution_sample_count_override: int | None = None,
+        ode_tolerances_override: tuple[float, float] | None = None,
+        capture_initial_state: bool = False,
         history_sink: dict[str, Any] | None = None,
         collect_diagnostics: bool = True,
         count_as_primary_evolution: bool = True,
@@ -4245,6 +4611,21 @@ def build_declared_mode_evolution(
         bdf_checkpoint_factory: Callable[..., Any] | None = None,
     ) -> tuple[dict[str, numpy.ndarray], dict[str, numpy.ndarray]]:
         """Integrate one Fourier mode through the declared graph."""
+
+        ode_rtol, ode_atol = (
+            (float(numerics.ode_rtol), float(numerics.ode_atol))
+            if ode_tolerances_override is None
+            else tuple(float(value) for value in ode_tolerances_override)
+        )
+        if not (
+            numpy.isfinite(ode_rtol)
+            and numpy.isfinite(ode_atol)
+            and ode_rtol > 0.0
+            and ode_atol > 0.0
+        ):
+            raise ValueError(
+                "Continuous tolerances must be finite and positive"
+            )
 
         nonlocal active_grids
         nonlocal active_declared_background_histories
@@ -4776,8 +5157,8 @@ def build_declared_mode_evolution(
                     state_vector,
                     numpy.asarray((left_eta, left_eta + dt)),
                     initial_time_scale=min(abs(dt), 1.0 / stiffness_scale),
-                    rtol=float(numerics.ode_rtol),
-                    atol=float(numerics.ode_atol),
+                    rtol=ode_rtol,
+                    atol=ode_atol,
                     affine_system=continuous_affine_system,
                     vectorized_rhs=(
                         interval_rhs if continuous_affine_system else None
@@ -4931,14 +5312,6 @@ def build_declared_mode_evolution(
             """Return mode histories and the final state vector."""
 
             nonlocal scalar_rhs_calls
-            histories = {
-                slot.variable: numpy.empty_like(
-                    active_grids["eta"],
-                    dtype=float,
-                )
-                for slot in runtime_spec.state_slots
-                if slot.order == 0
-            }
             runtime_envelope["evolution_peak_state_cells"] = max(
                 int(runtime_envelope.get("evolution_peak_state_cells", 0)),
                 int(active_grids["eta"].size) * len(runtime_spec.state_slots),
@@ -5013,12 +5386,59 @@ def build_declared_mode_evolution(
                         ),
                     )
 
-                _, initial_background = _scalar_background_context(0, 0.0)
+                initial_eta, initial_background = _scalar_background_context(
+                    0, 0.0
+                )
                 inverse_time_scale = max(
                     abs(float(k_value)),
                     abs(float(initial_background.get("Hconf", 0.0))),
                     1.0 / float(eta_values[-1] - eta_values[0]),
                 )
+                retain_normalized = (
+                    scaled_arithmetic._NORMALIZED_BDF_VERSION is not None
+                )
+                jacobian_structure = None
+                if retain_normalized and continuous_affine_system:
+                    base_context = _build_scalar_base_context(
+                        k_value=float(k_value),
+                        eta_value=initial_eta,
+                        background_scalars=initial_background,
+                        cache_token=(0, 0.0),
+                        resolve_graph=False,
+                    )
+                    suppressed_names = (
+                        output_name
+                        for runtime in split_collision_runtimes
+                        for output_name in (runtime.name, runtime.counterpart)
+                        if output_name is not None
+                        and (
+                            (
+                                continuous_collision_solver
+                                and runtime.target_slot_indices
+                                and runtime.activation_strategy
+                                != "tight_coupling"
+                            )
+                            or (
+                                not continuous_collision_solver
+                                and runtime.activation_strategy == "always"
+                            )
+                        )
+                    )
+                    jacobian_structure = compile_declared_jacobian_structure(
+                        state_slots=runtime_spec.state_slots,
+                        value_steps=(
+                            state_independent_value_steps
+                            + state_dependent_value_steps
+                            if generated_scalar_hierarchy
+                            else stage_value_steps
+                        ),
+                        derivative_steps=stage_derivative_steps,
+                        equation_steps=execution_plan.equation_slot_plans,
+                        collision_runtimes=split_collision_runtimes,
+                        base_names=base_context,
+                        suppressed_names=suppressed_names,
+                        affine_system=continuous_affine_system,
+                    )
                 bdf_checkpoints = []
 
                 def _make_bdf_checkpoint(*args):
@@ -5049,16 +5469,16 @@ def build_declared_mode_evolution(
                     state,
                     eta_values,
                     initial_time_scale=1.0 / inverse_time_scale,
-                    rtol=float(numerics.ode_rtol),
-                    atol=float(numerics.ode_atol),
+                    rtol=ode_rtol,
+                    atol=ode_atol,
                     affine_system=continuous_affine_system,
                     vectorized_rhs=(
                         _continuous_rhs if continuous_affine_system else None
                     ),
                     normalized_rhs=_continuous_normalized_rhs,
-                    retain_normalized=(
-                        scaled_arithmetic._NORMALIZED_BDF_VERSION is not None
-                    ),
+                    retain_normalized=retain_normalized,
+                    jacobian_structure=jacobian_structure,
+                    feature_boundaries=time_boundaries(k_value, eta_values),
                     **checkpoint_options,
                 )
                 if bdf_checkpoints:
@@ -5088,12 +5508,9 @@ def build_declared_mode_evolution(
                             ]
                             for slot in slots
                         },
-                        numpy.asarray(
-                            [
-                                continuous_history.scales[slot.index]
-                                for slot in slots
-                            ]
-                        ),
+                        continuous_history.scales[
+                            [slot.index for slot in slots]
+                        ],
                     )
                     final_state = _NormalizedTrajectory(
                         continuous_history.values[:, -1],
@@ -5109,6 +5526,14 @@ def build_declared_mode_evolution(
                     }
                     final_state = continuous_history[:, -1].copy()
                 return histories, final_state
+            histories = {
+                slot.variable: numpy.empty_like(
+                    active_grids["eta"],
+                    dtype=float,
+                )
+                for slot in runtime_spec.state_slots
+                if slot.order == 0
+            }
             tight_coupling_active = _tight_coupling_is_active(
                 active=False,
                 collision_rate=float(active_grids["collision_rate"][0]),
@@ -5257,9 +5682,10 @@ def build_declared_mode_evolution(
             )
             normalized = isinstance(final_state, _NormalizedTrajectory)
             if normalized:
-                final_physical = ScaledArray(
-                    final_state.values[:, numpy.newaxis]
-                ) * ScaledArray(final_state.scales[:, numpy.newaxis])
+                final_physical = (
+                    ScaledArray(final_state.values[:, numpy.newaxis])
+                    * final_state.scales[:, numpy.newaxis]
+                )
                 final_context = _build_scaled_stage_context(
                     _build_scalar_base_context(
                         k_value=float(k_value),
@@ -5432,6 +5858,12 @@ def build_declared_mode_evolution(
                 boundary_solution.x,
                 dtype=float,
             )
+        if capture_initial_state:
+            if history_sink is None:
+                raise ValueError(
+                    "Initial-state capture requires a history sink"
+                )
+            history_sink["initial_state"] = state.copy()
         histories, final_state = _integrate_declared_state_history(state)
         if diagnostic_source_audit and collect_diagnostics:
             # Audit the solver's native evolution grid before any source-grid
@@ -5518,10 +5950,7 @@ def build_declared_mode_evolution(
             history_sink["source_histories"] = (
                 source_histories
                 if isinstance(source_histories, NormalizedHistories)
-                else {
-                    name: numpy.asarray(history, dtype=float).copy()
-                    for name, history in source_histories.items()
-                }
+                else _copy_declared_source_histories(source_histories)
             )
             history_sink["source_arrays"] = {
                 name: numpy.asarray(values, dtype=float).copy()
@@ -5598,7 +6027,7 @@ def build_declared_mode_evolution(
 
         if float(mode_k_value) in history_capture_k_values:
             cache.set_cmb_evolution_history(
-                source_history_cache_prefix + (float(mode_k_value),),
+                source_history_cache_key(float(mode_k_value)),
                 evolution_eta,
                 evolution_histories,
             )
@@ -5672,26 +6101,7 @@ def build_declared_mode_evolution(
             numpy.isfinite(k_values_batch)
         ):
             raise ValueError("Batched CMB evolution requires finite k modes")
-        if not _can_batch_declared_evolution(
-            generated_scalar_hierarchy=generated_scalar_hierarchy,
-            shared_mode_grids_enabled=shared_generated_mode_grids_enabled,
-            mode_count=int(k_values_batch.size),
-            has_momentum_runtimes=bool(momentum_runtimes),
-            has_end_boundaries=bool(execution_plan.end_condition_entries),
-            adaptive_evolution_enabled=adaptive_controls.evolution_enabled,
-            adaptive_source_enabled=adaptive_controls.source_enabled,
-            adaptive_transfer_enabled=adaptive_controls.transfer_enabled,
-            adaptive_projection_enabled=adaptive_controls.projection_enabled,
-            adaptive_k_enabled=adaptive_k_enabled,
-            continuous_collision_solver=(
-                continuous_collision_solver and not ppf_batch_enabled
-            ),
-            has_declared_collision_operators=bool(
-                getattr(perturbation_data, "collision_operators", {})
-            ),
-            state_slots=runtime_spec.state_slots,
-            collision_runtimes=split_collision_runtimes,
-        ):
+        if not _batch_capable(int(k_values_batch.size)):
             return {}
         if not all(
             state_independent_collision_runtimes.get(runtime.name, False)
@@ -7096,6 +7506,141 @@ def build_declared_mode_evolution(
 
                 relaxation_rate = _ppf_relaxation_rate
 
+            collision_midpoint = None
+            if (
+                mode_count == 1
+                and relaxation_slot is None
+                and continuous_affine_system
+                and len(split_collision_runtimes) == 1
+            ):
+                candidate_runtime = split_collision_runtimes[0]
+                target_indices = numpy.asarray(
+                    candidate_runtime.target_slot_indices, dtype=int
+                )
+                damping_indices = numpy.asarray(
+                    candidate_runtime.damping_slot_indices, dtype=int
+                )
+                midpoint_eligible = bool(
+                    candidate_runtime.integration_strategy == "exact"
+                    and candidate_runtime.activation_strategy == "always"
+                    and target_indices.size <= 4
+                    and numpy.intersect1d(target_indices, damping_indices).size
+                    == 0
+                )
+                if midpoint_eligible:
+                    runtime_envelope.setdefault(
+                        "forced_collision_midpoint_steps", 0
+                    )
+                    runtime_envelope.setdefault(
+                        "forced_collision_midpoint_fallbacks", 0
+                    )
+
+                    def _apply_collision_midpoint(
+                        state_rows,
+                        *,
+                        step_index,
+                        left,
+                        right,
+                        dt,
+                        active,
+                    ):
+                        """Use the declared forced step only on stiff rows."""
+
+                        dynamic_scale = max(
+                            abs(float(local_k_values[0])),
+                            abs(float(hconf_interval_values[step_index])),
+                        )
+                        if (
+                            bool(active[0])
+                            or int(required_substeps[0, step_index]) < 64
+                            or float(phase_scale[0, step_index])
+                            <= dynamic_scale
+                        ):
+                            return None, 0
+                        state = numpy.asarray(state_rows[0], dtype=float)
+                        tiny = numpy.finfo(float).tiny
+                        if numpy.any(
+                            (numpy.abs(state) > 0) & (numpy.abs(state) < tiny)
+                        ):
+                            runtime_envelope[
+                                "forced_collision_midpoint_fallbacks"
+                            ] += 1
+                            return None, 0
+                        attempted_stages = 0
+
+                        def evaluate_rhs(blend, values):
+                            """Evaluate the collision-suppressed RHS."""
+
+                            nonlocal attempted_stages
+                            attempted_stages += 1
+                            return _batch_rhs(
+                                values[numpy.newaxis, :],
+                                step_index=step_index,
+                                blend=blend,
+                                active=active,
+                            )[0]
+
+                        def evaluate_operator(blend):
+                            """Resolve the same declared matrix and damping."""
+
+                            rates, matrices, coefficients = (
+                                _batch_collision_metadata(
+                                    runtime=candidate_runtime,
+                                    step_index=step_index,
+                                    blend=blend,
+                                )
+                            )
+                            rate = float(rates[0])
+                            if abs(rate) <= 1e-12:
+                                rate = 0.0
+                            diagonal = (
+                                numpy.full(
+                                    damping_indices.size,
+                                    rate * float(coefficients[0]),
+                                )
+                                if damping_indices.size
+                                else numpy.empty(0)
+                            )
+                            return rate * matrices[0], diagonal
+
+                        try:
+                            with numpy.errstate(
+                                under="raise", over="raise", invalid="raise"
+                            ):
+                                result = _forced_collision_midpoint_step(
+                                    state,
+                                    dt=dt,
+                                    left=left,
+                                    right=right,
+                                    target_indices=target_indices,
+                                    damping_indices=damping_indices,
+                                    rhs=evaluate_rhs,
+                                    operator=evaluate_operator,
+                                )
+                        except (
+                            FloatingPointError,
+                            OverflowError,
+                            numpy.linalg.LinAlgError,
+                        ):
+                            runtime_envelope[
+                                "forced_collision_midpoint_fallbacks"
+                            ] += 1
+                            return None, attempted_stages
+                        if numpy.any(
+                            (numpy.abs(result) > 0)
+                            & (numpy.abs(result) < tiny)
+                        ):
+                            runtime_envelope[
+                                "forced_collision_midpoint_fallbacks"
+                            ] += 1
+                            return None, attempted_stages
+                        runtime_envelope[
+                            "forced_collision_midpoint_steps"
+                        ] += 1
+                        return result[numpy.newaxis, :], attempted_stages
+
+                    collision_midpoint = _apply_collision_midpoint
+
             split_ratio = 1.0 if common_schedule_allowed else None
             checkpoint = (
                 rk_checkpoint_factory(
@@ -7124,6 +7669,7 @@ def build_declared_mode_evolution(
                 relaxation_rate=relaxation_rate,
                 split_interval_ratio=split_ratio,
                 checkpoint=checkpoint,
+                collision_midpoint=collision_midpoint,
             )
             if checkpoint is not None:
                 for name, count in (
@@ -7490,4 +8036,10 @@ def build_declared_mode_evolution(
         mode_grids_for_k=_mode_grids_for_k,
         history_capture_k_values=history_capture_k_values,
         resample_mode_history=_resample_mode_history,
+        revalidate_retry_initial_state=_revalidate_retry_initial_state,
+        scalar_bdf_primary_only=bool(
+            not execution_plan.end_condition_entries
+            and (not split_collision_runtimes or continuous_collision_solver)
+            and not _batch_capable(1)
+        ),
     )

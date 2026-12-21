@@ -33,6 +33,563 @@ class _ModeHistoryCaptured(BaseException):
 class ModeEvolutionTestCase(unittest.TestCase):
     """Exercise hierarchy scheduling apart from public orchestration."""
 
+    def test_declared_narrow_and_oscillatory_drives_use_local_time_nodes(self):
+        """A real BDF mode cannot skip declared time-only forcing."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        for kind in ("narrow", "oscillatory"):
+            with self.subTest(kind=kind):
+                raw = test_cmb._analytic_signal_contract(decay_rate=0.0)
+                raw["model_parameters"].update(
+                    {"seed": 0.0, "center": 5000.1234, "width": 0.01}
+                )
+                if kind == "narrow":
+                    raw["perturbations"]["derived"]["pulse"] = {
+                        "expression": "exp(-((eta-center)/width)**2)/width"
+                    }
+                    rhs = "pulse"
+                else:
+                    rhs = "sin(2*pi*eta/1000)**2"
+                raw["perturbations"]["equations"]["evolve_signal_mode"][
+                    "rhs"
+                ] = rhs
+                contract = test_cmb._prepare_declared_contract(raw)
+                observed = {}
+                execution = test_cmb.cmb_execution
+                compute = execution._compute_custom_cmb_spectrum_data_impl
+
+                def capture(inputs):
+                    runtime = mode_evolution.build_declared_mode_evolution(
+                        inputs
+                    )
+                    sink = {}
+                    runtime.evolve_declared_mode(
+                        0.001,
+                        history_sink=sink,
+                        collect_diagnostics=False,
+                        count_as_primary_evolution=False,
+                    )
+                    observed.update(sink)
+                    raise _ModeHistoryCaptured()
+
+                with (
+                    mock.patch.object(
+                        test_cmb.cmb_execution,
+                        "build_declared_mode_evolution",
+                        side_effect=capture,
+                    ),
+                    self.assertRaises(_ModeHistoryCaptured),
+                ):
+                    compute(
+                        contract,
+                        (20,),
+                        source_probe=(0.001,),
+                        requested_spectra=("TT",),
+                        performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+                    )
+                if kind == "narrow":
+                    expected = math.sqrt(math.pi)
+                    time_boundaries = observed["evolution_eta"]
+                    self.assertLess(
+                        numpy.min(abs(time_boundaries - 5000.1234)),
+                        0.001,
+                    )
+                    with_time_boundaries = time_boundaries.size
+                    self.assertGreater(
+                        with_time_boundaries, observed["source_eta"].size
+                    )
+                else:
+                    first, last = observed["source_eta"][[0, -1]]
+                    expected = (last - first) / 2 - 1000 / (8 * math.pi) * (
+                        math.sin(4 * math.pi * last / 1000)
+                        - math.sin(4 * math.pi * first / 1000)
+                    )
+                actual = observed["source_histories"]["signal_mode"][-1]
+                self.assertLess(abs(float(actual) / expected - 1), 0.001)
+                test_cmb.cmb_execution.cache.clear_cmb_caches()
+
+    def test_wave_dependent_narrow_sources_reach_source_grid(self):
+        """All requested waves retain their own source feature locations."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._analytic_signal_contract(decay_rate=0.0)
+        raw["model_parameters"].update(
+            {"seed": 1.0, "center": 5000.1234, "width": 0.01}
+        )
+        signal_source = raw["perturbations"]["sources"]["signal_source"]
+        signal_source["expression"] = (
+            "exp(-((eta-center-100*k)/width)**2)/width * signal_mode"
+        )
+        contract = test_cmb._prepare_declared_contract(raw)
+        observed = {}
+
+        def capture(inputs):
+            runtime = mode_evolution.build_declared_mode_evolution(inputs)
+            for wave in (0.001, 0.002):
+                sink = {}
+                runtime.evolve_declared_mode(
+                    wave,
+                    history_sink=sink,
+                    collect_diagnostics=False,
+                    count_as_primary_evolution=False,
+                )
+                observed[wave] = sink
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cmb_execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                source_probe=(0.001, 0.002),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+        for wave, sink in observed.items():
+            source_eta = sink["source_eta"]
+            self.assertLess(
+                numpy.min(abs(source_eta - (5000.1234 + 100 * wave))), 0.001
+            )
+            integral = numpy.trapz(
+                sink["source_arrays"]["signal_source"], source_eta
+            )
+            self.assertLess(abs(integral / math.sqrt(math.pi) - 1), 0.01)
+
+    def test_feature_boundaries_preserve_amplified_retained_state(self):
+        """A missed impulse must not erase a below-binary64 input state."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.time_features import (
+            compile_declared_time_features,
+            resolve_declared_time_features,
+        )
+
+        expression = SimpleNamespace(
+            expression="exp(-((eta-0.391234)/0.00001)**2)",
+            dependencies=("eta",),
+        )
+        plan = SimpleNamespace(
+            value_steps=(),
+            source_steps=(),
+            derivative_steps=(),
+            equation_slot_plans=(SimpleNamespace(compiled_rhs=expression),),
+        )
+        features = compile_declared_time_features(plan, {})
+        nodes, unresolved = resolve_declared_time_features(
+            features, 0.0, 1.0, {}, 0.00125
+        )
+        self.assertFalse(unresolved)
+        initial = ScaledArray([0.5, 0.0], [-1075, 0])
+        gain = 1e300
+
+        def rhs(_eta, _state):
+            raise AssertionError("Retained evolution requires the scaled RHS")
+
+        def scaled_rhs(eta, state, scales):
+            factors = scales if state.ndim == 1 else scales[:, None]
+            physical = ScaledArray(state) * factors
+            pulse = math.exp(-(((eta - 0.391234) / 0.00001) ** 2)) / 0.00001
+            terms = (
+                0 * physical[0] / scales[0],
+                gain * physical[0] * pulse / scales[1],
+            )
+            return ScaledArray(
+                numpy.stack([value.mantissa for value in terms]),
+                numpy.stack([value.exponent for value in terms]),
+            )
+
+        trajectory = mode_evolution._integrate_scaled_continuous_history(
+            rhs,
+            initial,
+            numpy.linspace(0.0, 1.0, 9),
+            initial_time_scale=1.0,
+            rtol=1e-8,
+            atol=1e-11,
+            affine_system=True,
+            vectorized_rhs=rhs,
+            normalized_rhs=scaled_rhs,
+            retain_normalized=True,
+            feature_boundaries=nodes[1:-1],
+        )
+        self.assertEqual(initial[0].as_float(), 0.0)
+        actual = (
+            ScaledArray(trajectory.values[1, -1]) * trajectory.scales[1]
+        ).as_float()
+        expected = (gain * initial[0] * math.sqrt(math.pi)).as_float()
+        self.assertGreater(actual, 0.0)
+        self.assertLess(abs(actual / expected - 1), 0.002)
+
+    def test_unsupported_explicit_source_is_reported_by_runtime(self):
+        """An unsupported time function remains visible to acceptance."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._analytic_signal_contract(decay_rate=0.0)
+        signal_source = raw["perturbations"]["sources"]["signal_source"]
+        signal_source["expression"] = "cosh(eta/20000) * signal_mode"
+        contract = test_cmb._prepare_declared_contract(raw)
+        observed = {}
+
+        def capture(inputs):
+            observed.update(inputs.runtime_envelope)
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cmb_execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                source_probe=(0.001,),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+        self.assertTrue(
+            any(
+                "cosh" in item
+                for item in observed["unresolved_explicit_time_features"]
+            )
+        )
+
+    def test_generic_native_grids_honor_declared_count_and_overrides(self):
+        """Keep the base and comparison meshes on their requested tiers."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._analytic_signal_contract()
+        raw["numerical"]["evolution_eta_sample_count"] = 192
+        contract = test_cmb._prepare_declared_contract(raw)
+        observed = {}
+
+        def capture(inputs):
+            runtime = mode_evolution.build_declared_mode_evolution(inputs)
+            observed["scalar_bdf_primary_only"] = (
+                runtime.scalar_bdf_primary_only
+            )
+            observed["source"] = inputs.source_grids["eta"].copy()
+            for name, count in (("base", None), ("coarse", 64), ("fine", 256)):
+                observed[name] = runtime.mode_grids_for_k(
+                    0.001, evolution_sample_count_override=count
+                )[0]["eta"]
+            without_count = replace(
+                inputs,
+                numerics=replace(
+                    inputs.numerics, evolution_eta_sample_count=None
+                ),
+            )
+            observed["default"] = mode_evolution.build_declared_mode_evolution(
+                without_count
+            ).mode_grids_for_k(0.001)[0]["eta"]
+            runtime.history_capture_k_values.add(0.001)
+            with mock.patch.object(
+                mode_evolution.cache, "set_cmb_evolution_history"
+            ) as retain:
+                runtime.record_stage_diagnostic_histories(
+                    0,
+                    0.001,
+                    evolution_eta=observed["base"],
+                    evolution_histories={},
+                    source_eta=observed["source"],
+                    source_histories={},
+                    source_arrays={},
+                )
+            observed["history_key"] = retain.call_args.args[0]
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cmb_execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                source_probe=(0.001,),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+
+        source = observed["source"]
+        self.assertEqual(source.size, 128)
+        self.assertTrue(observed["scalar_bdf_primary_only"])
+        for name, count in (("base", 192), ("coarse", 64), ("fine", 256)):
+            grid = observed[name]
+            self.assertEqual(grid.size, count)
+            numpy.testing.assert_array_equal(grid[[0, -1]], source[[0, -1]])
+            self.assertTrue(numpy.all(numpy.diff(grid) > 0))
+        numpy.testing.assert_array_equal(observed["default"], source)
+        self.assertEqual(
+            observed["history_key"][-2:],
+            (0.001, ("explicit_evolution_grid", 1)),
+        )
+        self.assertTrue(numpy.all(numpy.isin(source, observed["base"])))
+        self.assertTrue(numpy.all(numpy.isin(source, observed["fine"])))
+
+    def test_retry_initial_state_revalidates_exact_signed_values(self):
+        """Reject different initial bits and restore the active context."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._analytic_signal_contract(decay_rate=0.0)
+        raw["model_parameters"]["seed"] = 0.0
+        contract = test_cmb._prepare_declared_contract(raw)
+        observed = {}
+
+        def capture(inputs):
+            runtime = mode_evolution.build_declared_mode_evolution(inputs)
+            sink = {}
+            runtime.evolve_declared_mode(
+                0.001,
+                history_sink=sink,
+                capture_initial_state=True,
+                collect_diagnostics=False,
+                count_as_primary_evolution=False,
+            )
+            initial = sink["initial_state"]
+            before = runtime.snapshot()
+            observed["matching"] = runtime.revalidate_retry_initial_state(
+                0.001, initial
+            )
+            altered = initial.copy()
+            altered[0] = -0.0
+            observed["signed_zero"] = runtime.revalidate_retry_initial_state(
+                0.001, altered
+            )
+            after = runtime.snapshot()
+            observed["context_restored"] = (
+                before["active_grids"] is after["active_grids"]
+                and before["active_k_value"] == after["active_k_value"]
+            )
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cmb_execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                source_probe=(0.001,),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+        self.assertTrue(observed["matching"])
+        self.assertFalse(observed["signed_zero"])
+        self.assertTrue(observed["context_restored"])
+
+    def test_retry_rechecks_generated_initial_constraints(self):
+        """An exact retry must rerun generated constraint validation."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._speedup_contract(
+            test_cmb._declared_scalar_hierarchy_contract()
+        )
+        raw["perturbations"]["accuracy_controls"][
+            "continuous_collision_solver"
+        ] = True
+        contract = test_cmb._prepare_declared_contract(raw)
+        observed = {}
+
+        def capture(inputs):
+            with mock.patch.object(
+                mode_evolution,
+                "_can_batch_declared_evolution",
+                return_value=False,
+            ):
+                runtime = mode_evolution.build_declared_mode_evolution(inputs)
+            observed["eligible"] = runtime.scalar_bdf_primary_only
+            sink = {}
+            with (
+                mock.patch.object(
+                    mode_evolution,
+                    "_integrate_scaled_continuous_history",
+                    side_effect=_ModeHistoryCaptured,
+                ),
+                self.assertRaises(_ModeHistoryCaptured),
+            ):
+                runtime.evolve_declared_mode(
+                    0.001,
+                    history_sink=sink,
+                    capture_initial_state=True,
+                    collect_diagnostics=False,
+                    count_as_primary_evolution=False,
+                )
+            inputs.initial_state_diagnostics_by_k.clear()
+            validate = (
+                mode_evolution._validate_generated_scalar_initial_constraints
+            )
+            with mock.patch.object(
+                mode_evolution,
+                "_validate_generated_scalar_initial_constraints",
+                wraps=validate,
+            ) as checked:
+                observed["matching"] = runtime.revalidate_retry_initial_state(
+                    0.001, sink["initial_state"]
+                )
+                observed["checks"] = checked.call_count
+            observed["diagnostics"] = inputs.initial_state_diagnostics_by_k
+            altered = sink["initial_state"].copy()
+            altered[0] = numpy.nextafter(altered[0], numpy.inf)
+            observed["changed"] = runtime.revalidate_retry_initial_state(
+                0.001, altered
+            )
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cmb_execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                source_probe=(0.001,),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+        self.assertTrue(observed["eligible"])
+        self.assertTrue(observed["matching"])
+        self.assertFalse(observed["changed"])
+        self.assertGreater(observed["checks"], 0)
+        self.assertIn("0.001", observed["diagnostics"])
+        self.assertTrue(
+            observed["diagnostics"]["0.001"]["constraint_diagnostics"]
+        )
+
+    def test_retry_excludes_end_boundary_shooting(self):
+        """A changed ODE tolerance can change the boundary solve itself."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._analytic_signal_contract(decay_rate=1.0e-4)
+        raw["perturbations"]["initial_conditions"].pop("signal_seed")
+        raw["perturbations"]["boundary_conditions"]["signal_end"] = {
+            "target": {"variable": "signal_mode", "wrt": "tau", "order": 0},
+            "expression": "0.5",
+            "anchor": "end",
+        }
+        contract = test_cmb._prepare_declared_contract(raw)
+        observed = []
+
+        def capture(inputs):
+            runtime = mode_evolution.build_declared_mode_evolution(inputs)
+            observed.append(runtime.scalar_bdf_primary_only)
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cmb_execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                source_probe=(0.001,),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+        self.assertEqual(observed, [False])
+
+    def test_generated_fallback_grids_honor_declared_count(self):
+        """Generated fallback meshes honor the same native-grid controls."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._speedup_contract(
+            test_cmb._declared_scalar_hierarchy_contract()
+        )
+        raw["numerical"]["evolution_eta_sample_count"] = 192
+        contract = test_cmb._prepare_declared_contract(raw)
+        observed = {}
+
+        def capture(inputs):
+            runtime = mode_evolution.build_declared_mode_evolution(inputs)
+            manifest = dict(inputs.manifest_summary)
+            manifest["initial_condition_family_names"] = ()
+            fallback = mode_evolution.build_declared_mode_evolution(
+                replace(inputs, manifest_summary=manifest)
+            )
+            for name, owner, wave in (
+                ("nonadiabatic", fallback, 0.001),
+                ("zero_wave", runtime, 0.0),
+            ):
+                observed[name] = (
+                    owner.mode_grids_for_k(wave)[0]["eta"],
+                    owner.mode_grids_for_k(
+                        wave, evolution_sample_count_override=64
+                    )[0]["eta"],
+                )
+            observed["source"] = inputs.source_grids["eta"]
+            observed["adiabatic_key"] = inputs.source_history_cache_key(0.001)
+            observed["zero_wave_key"] = inputs.source_history_cache_key(0.0)
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cmb_execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                source_probe=(0.001,),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+        for base, coarse in (observed["nonadiabatic"], observed["zero_wave"]):
+            self.assertEqual((base.size, coarse.size), (192, 64))
+            numpy.testing.assert_array_equal(
+                base[[0, -1]], observed["source"][[0, -1]]
+            )
+            numpy.testing.assert_array_equal(
+                coarse[[0, -1]], observed["source"][[0, -1]]
+            )
+        self.assertNotEqual(
+            observed["adiabatic_key"][-1], ("explicit_evolution_grid", 1)
+        )
+        self.assertEqual(
+            observed["zero_wave_key"][-1], ("explicit_evolution_grid", 1)
+        )
+
     def test_scaled_coordinate_and_initial_drive_helpers(self):
         """Keep a nonzero drive and expose its declared coordinate values."""
 
@@ -42,10 +599,19 @@ class ModeEvolutionTestCase(unittest.TestCase):
         )
 
         tiny = numpy.nextafter(0.0, 1.0)
-        self.assertEqual(
-            mode_evolution._positive_initial_scale(ScaledArray(tiny) * 0.25),
-            tiny,
+        scale = mode_evolution._positive_initial_scale(
+            ScaledArray(tiny) * 0.25
         )
+        self.assertEqual(scale.as_float(), 0.0)
+        self.assertEqual((scale / ScaledArray(tiny)).as_float(), 0.25)
+        maximum = mode_evolution._maximum_scaled_scales(
+            ScaledArray([0.0, 0.5, 0.75], [0, -2148, -2148]),
+            ScaledArray([0.5, 0.75, 0.5], [-(2**80), -2148, -2147]),
+        )
+        numpy.testing.assert_array_equal(
+            maximum.exponent, [-(2**80), -2148, -2147]
+        )
+        numpy.testing.assert_array_equal(maximum.mantissa, [0.5, 0.75, 0.5])
         with self.assertRaisesRegex(ValueError, "non-finite"):
             mode_evolution._positive_initial_scale(ScaledArray(numpy.inf))
         scaled_context = ScaledContext({"a": 0.5})
@@ -138,14 +704,32 @@ class ModeEvolutionTestCase(unittest.TestCase):
                             ).items()
                         }
                 runtime = build(replace(inputs, **replacements))
-                runtime.evolve_declared_mode(
+                states, _ = runtime.evolve_declared_mode(
                     0.001, history_sink=captured, collect_diagnostics=False
                 )
+                if limit == 1:
+                    name = next(iter(states))
+                    self.assertIsInstance(
+                        history_store._mapped_history_root(
+                            captured["source_histories"][name]
+                        ),
+                        numpy.memmap,
+                    )
+                    before = float(captured["source_histories"][name][0])
+                    states[name][0] += 1.0
+                    self.assertEqual(
+                        captured["source_histories"][name][0], before
+                    )
                 raise _ModeHistoryCaptured()
 
             with (
                 mock.patch.object(
                     mode_evolution.cache, "_STAGE_CONTEXT_CACHE_LIMIT", limit
+                ),
+                mock.patch.object(
+                    history_store,
+                    "NATIVE_HISTORY_MEMORY_CELLS",
+                    1 if limit == 1 else 16_000_000,
                 ),
                 mock.patch.object(
                     mode_evolution.cache._StageContextCache,
@@ -162,7 +746,11 @@ class ModeEvolutionTestCase(unittest.TestCase):
                 )
             histories.append(captured)
         self.assertGreaterEqual(len(evictions[1]), 3)
-        for category in ("evolution_histories", "source_arrays"):
+        for category in (
+            "evolution_histories",
+            "source_histories",
+            "source_arrays",
+        ):
             self.assertEqual(
                 histories[0][category].keys(), histories[1][category].keys()
             )
@@ -285,6 +873,7 @@ class ModeEvolutionTestCase(unittest.TestCase):
     def test_scaled_mode_rhs_matches_declared_scalar_graph(self):
         """Use the real scalar declarations for normalized Jacobian columns."""
 
+        from copernican.lib.likelihoods.cmb.runtime import scaled_arithmetic
         from tests.copernican.lib.likelihoods.cmb import test_cmb
 
         raw = test_cmb._speedup_contract(
@@ -317,6 +906,22 @@ class ModeEvolutionTestCase(unittest.TestCase):
                 actual, expected, rtol=2e-12, atol=1e-12
             )
             numpy.testing.assert_array_equal(single, actual[:, 0])
+            structure = kwargs["jacobian_structure"]
+            self.assertIsNotNone(structure)
+
+            def scaled_rhs(time, values):
+                return kwargs["normalized_rhs"](
+                    time, values, scales
+                ).as_float()
+
+            grouped = mode_evolution.evaluate_colored_jacobian(
+                scaled_rhs, float(eta[0]), structure
+            ).toarray()
+            baseline = scaled_rhs(float(eta[0]), numpy.eye(len(initial)))
+            baseline -= scaled_rhs(float(eta[0]), numpy.zeros(len(initial)))[
+                :, None
+            ]
+            numpy.testing.assert_array_equal(grouped, baseline)
             observed.append(actual)
             raise _ModeHistoryCaptured()
 
@@ -326,6 +931,9 @@ class ModeEvolutionTestCase(unittest.TestCase):
                 mode_evolution,
                 "_integrate_scaled_continuous_history",
                 side_effect=capture,
+            ),
+            mock.patch.object(
+                scaled_arithmetic, "_NORMALIZED_BDF_VERSION", "scaled-v1"
             ),
             self.assertRaises(_ModeHistoryCaptured),
         ):
@@ -380,6 +988,7 @@ class ModeEvolutionTestCase(unittest.TestCase):
     def test_scaled_mode_rhs_matches_state_dependent_collision(self):
         """Keep a nonlinear declared collision block in the continuous RHS."""
 
+        from copernican.lib.likelihoods.cmb.runtime import scaled_arithmetic
         from tests.copernican.lib.likelihoods.cmb import test_cmb
 
         raw = test_cmb._split_collision_contract()
@@ -398,6 +1007,7 @@ class ModeEvolutionTestCase(unittest.TestCase):
             """Compare nonlinear probes with the ordinary declared owner."""
 
             self.assertFalse(kwargs["affine_system"])
+            self.assertIsNone(kwargs["jacobian_structure"])
             scales = numpy.maximum(numpy.abs(initial), 1e-12)
             probes = numpy.column_stack((initial, initial * 1.1))
             expected = (
@@ -425,6 +1035,9 @@ class ModeEvolutionTestCase(unittest.TestCase):
                 mode_evolution,
                 "_integrate_scaled_continuous_history",
                 side_effect=capture,
+            ),
+            mock.patch.object(
+                scaled_arithmetic, "_NORMALIZED_BDF_VERSION", "scaled-v1"
             ),
             self.assertRaises(_ModeHistoryCaptured),
         ):
@@ -519,6 +1132,120 @@ class ModeEvolutionTestCase(unittest.TestCase):
                 resolved_sources["temperature_monopole"],
                 sources["temperature_monopole"],
             )
+            with mock.patch.object(
+                history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1
+            ):
+                mapped_histories = (
+                    mode_evolution._interpolate_declared_histories(
+                        inputs.active_grids["eta"],
+                        histories,
+                        inputs.active_grids["eta"],
+                    )
+                )
+                self.assertIsInstance(
+                    history_store._mapped_history_root(
+                        mapped_histories.normalized["theta_gamma0"]
+                    ),
+                    numpy.memmap,
+                )
+                mapped_sources = cells[
+                    "_evaluate_source_histories"
+                ].cell_contents(
+                    0.01,
+                    mapped_histories,
+                    collect_diagnostics=False,
+                    required_source_names={"temperature_monopole"},
+                    evaluation_grids=(
+                        inputs.active_grids,
+                        inputs.active_declared_background_histories,
+                        inputs.active_coordinate_rate_histories,
+                    ),
+                )
+                numpy.testing.assert_array_equal(
+                    mapped_sources["temperature_monopole"],
+                    resolved_sources["temperature_monopole"],
+                )
+                indices = numpy.arange(0, size, 2)
+                with mock.patch.object(
+                    mode_evolution,
+                    "_select_normalized_histories",
+                    wraps=mode_evolution._select_normalized_histories,
+                ) as select:
+                    selected_sources = cells[
+                        "_evaluate_source_histories"
+                    ].cell_contents(
+                        0.01,
+                        histories,
+                        collect_diagnostics=False,
+                        source_grid_indices=indices,
+                        required_source_names={"temperature_monopole"},
+                    )
+                select.assert_called_once()
+                numpy.testing.assert_array_equal(
+                    selected_sources["temperature_monopole"],
+                    resolved_sources["temperature_monopole"][indices],
+                )
+                raw_histories = {
+                    name: numpy.zeros_like(values)
+                    for name, values in columns.items()
+                }
+                raw_histories["theta_gamma0"][:] = 1e-300
+                raw_sources = cells[
+                    "_evaluate_source_histories"
+                ].cell_contents(
+                    0.01,
+                    raw_histories,
+                    collect_diagnostics=False,
+                    required_source_names={"temperature_monopole"},
+                    evaluation_grids=(
+                        inputs.active_grids,
+                        inputs.active_declared_background_histories,
+                        inputs.active_coordinate_rate_histories,
+                    ),
+                )
+                build_context = cells["_build_array_context"].cell_contents
+                eager_raw = build_context(raw_histories, k_value=0.01)
+                with mock.patch.object(
+                    mode_evolution, "_RAW_SOURCE_GRAPH_CACHE_BYTES", 0
+                ):
+                    bounded_raw = build_context(
+                        raw_histories, k_value=0.01, retain_source_values=True
+                    )
+                    self.assertEqual(set(bounded_raw), set(eager_raw))
+                    for name in eager_raw:
+                        numpy.testing.assert_array_equal(
+                            bounded_raw[name], eager_raw[name]
+                        )
+                    bounded_sources = cells[
+                        "_evaluate_declared_sources"
+                    ].cell_contents(bounded_raw, k_value=0.01)
+                    eager_sources = cells[
+                        "_evaluate_declared_sources"
+                    ].cell_contents(eager_raw, k_value=0.01)
+                    self.assertEqual(set(bounded_sources), set(eager_sources))
+                    for name in eager_sources:
+                        numpy.testing.assert_array_equal(
+                            bounded_sources[name], eager_sources[name]
+                        )
+                with mock.patch.object(
+                    mode_evolution,
+                    "_copy_declared_source_histories",
+                    wraps=mode_evolution._copy_declared_source_histories,
+                ) as copy_sources:
+                    selected_raw = cells[
+                        "_evaluate_source_histories"
+                    ].cell_contents(
+                        0.01,
+                        raw_histories,
+                        collect_diagnostics=False,
+                        source_grid_indices=indices,
+                        required_source_names={"temperature_monopole"},
+                    )
+                copy_sources.assert_called_once()
+                numpy.testing.assert_array_equal(
+                    selected_raw["temperature_monopole"],
+                    raw_sources["temperature_monopole"][indices],
+                )
             raise _ModeHistoryCaptured()
 
         self.addCleanup(test_cmb.cache.clear_cmb_caches)
@@ -541,6 +1268,94 @@ class ModeEvolutionTestCase(unittest.TestCase):
         self.assertAlmostEqual(
             float(observed[0][0]) / (tiny * 1e300 * 0.25), 1.0
         )
+
+    def test_generated_isw_source_depends_on_neighboring_histories(self):
+        """Check both metric history gradients on a nonuniform grid."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._speedup_contract(
+            test_cmb._declared_scalar_hierarchy_contract()
+        )
+        contract = test_cmb._prepare_declared_contract(raw)
+        build = test_cmb.cmb_execution.build_declared_mode_evolution
+        observed = []
+
+        def capture(inputs):
+            runtime = build(inputs)
+            function = runtime.evolve_declared_mode
+            while hasattr(function, "__wrapped__"):
+                function = function.__wrapped__
+            cells = dict(
+                zip(function.__code__.co_freevars, function.__closure__)
+            )
+            context_for = cells["_build_array_context"].cell_contents
+            source_for = cells["_evaluate_declared_sources"].cell_contents
+            eta = numpy.asarray(inputs.active_grids["eta"])
+            optical_depth = numpy.asarray(inputs.active_grids["tau"])
+            center = int(numpy.argmin(numpy.abs(optical_depth - 1.0)))
+            self.assertGreater(center, 0)
+            self.assertLess(center, len(eta) - 1)
+            self.assertGreater(numpy.exp(-optical_depth[center]), 0.1)
+            names = [
+                slot.variable
+                for slot in inputs.runtime_spec.state_slots
+                if slot.order == 0
+            ]
+            for neighbor in (center - 1, center + 1):
+                columns = {name: numpy.zeros_like(eta) for name in names}
+                columns["Phi"][neighbor] = 1.0
+                for retained in (False, True):
+                    histories = (
+                        NormalizedHistories(columns, [1.0] * len(names))
+                        if retained
+                        else columns
+                    )
+                    context = context_for(histories, k_value=0.01)
+                    source = source_for(
+                        context,
+                        k_value=0.01,
+                        required_source_names={"temperature_isw"},
+                    )["temperature_isw"]
+                    psi = context["Psi"]
+                    if retained:
+                        psi = psi.as_float()
+                    expected = numpy.exp(-optical_depth[center]) * (
+                        numpy.gradient(columns["Phi"], eta, edge_order=2)[
+                            center
+                        ]
+                        + numpy.gradient(psi, eta, edge_order=2)[center]
+                    )
+                    self.assertNotEqual(float(source[center]), 0.0)
+                    numpy.testing.assert_allclose(
+                        source[center], expected, rtol=1e-12, atol=0.0
+                    )
+                    observed.append(float(source[center]))
+            numpy.testing.assert_allclose(
+                observed[::2], observed[1::2], rtol=1e-12, atol=0.0
+            )
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+                source_probe=(0.01,),
+            )
+        self.assertEqual(len(observed), 4)
 
     def test_normalized_generated_mode_reaches_source_diagnostics(self):
         """Exercise the full source and constraint path on a bounded grid."""
@@ -649,6 +1464,12 @@ class ModeEvolutionTestCase(unittest.TestCase):
             self.assertIsInstance(
                 sink["evolution_histories"], NormalizedHistories
             )
+            self.assertIsInstance(
+                history_store._mapped_history_root(
+                    sink["evolution_histories"].normalized["Phi"]
+                ),
+                numpy.memmap,
+            )
             self.assertIn("Phi", sink["native_context"])
             numpy.testing.assert_array_equal(
                 sink["native_context"]["Phi"],
@@ -680,6 +1501,7 @@ class ModeEvolutionTestCase(unittest.TestCase):
 
         self.addCleanup(test_cmb.cache.clear_cmb_caches)
         with (
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
             mock.patch.object(
                 test_cmb.cmb_execution,
                 "build_declared_mode_evolution",
@@ -718,10 +1540,13 @@ class ModeEvolutionTestCase(unittest.TestCase):
             return result
 
         self.addCleanup(test_cmb.cache.clear_cmb_caches)
-        with mock.patch.object(
-            mode_evolution,
-            "_integrate_scaled_continuous_history",
-            side_effect=normalized,
+        with (
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(
+                mode_evolution,
+                "_integrate_scaled_continuous_history",
+                side_effect=normalized,
+            ),
         ):
             spectra = test_cmb.cmb.compute_cmb_spectrum_from_contract(
                 contract, numpy.arange(20, 30, dtype=int), spectra=("TT",)
@@ -802,6 +1627,82 @@ class ModeEvolutionTestCase(unittest.TestCase):
                 ]
             )
 
+        with (
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(
+                mode_evolution, "solve_ivp", side_effect=AssertionError
+            ),
+        ):
+            trajectory = mode_evolution._integrate_scaled_continuous_history(
+                rhs,
+                initial,
+                eta,
+                initial_time_scale=0.1,
+                rtol=1e-6,
+                atol=1e-9,
+                affine_system=True,
+                vectorized_rhs=rhs,
+                normalized_rhs=normalized_rhs,
+                retain_normalized=True,
+            )
+        self.assertIsInstance(trajectory, mode_evolution._NormalizedTrajectory)
+        self.assertIsInstance(
+            history_store._mapped_history_root(trajectory.values), numpy.memmap
+        )
+        expected = (
+            gain
+            * initial[0]
+            * (numpy.exp(-eta) - numpy.exp(-100 * eta))
+            / 99.0
+        )
+        actual = (
+            ScaledArray(trajectory.values[1]) * trajectory.scales[1]
+        ).as_float()
+        relative = numpy.max(numpy.abs(actual - expected)) / numpy.max(
+            numpy.abs(expected)
+        )
+        self.assertLess(float(relative), 1e-4)
+        self.assertGreater(numpy.count_nonzero(trajectory.values[0]), 0)
+        self.assertGreater(
+            numpy.count_nonzero(
+                (trajectory.values[0] != 0)
+                & (
+                    (
+                        ScaledArray(trajectory.values[0])
+                        * trajectory.scales[0]
+                    ).as_float()
+                    == 0
+                )
+            ),
+            0,
+        )
+
+    def test_integrate_scaled_radau_preserves_subnormal_drive(self):
+        """Retain an amplified state across Radau's internal stages."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        eta = numpy.linspace(0.0, 0.1, 17)
+        initial = numpy.array([float(5e-323), 0.0])
+        gain = 1.0e300
+
+        def rhs(_eta, state):
+            return numpy.array([-100.0 * state[0], gain * state[0] - state[1]])
+
+        def normalized_rhs(_eta, state, scales):
+            factor = scales if state.ndim == 1 else scales[:, None]
+            physical = ScaledArray(state) * ScaledArray(factor)
+            return numpy.asarray(
+                [
+                    (-100.0 * physical[0] / scales[0]).as_float(),
+                    (
+                        (gain * physical[0] - physical[1]) / scales[1]
+                    ).as_float(),
+                ]
+            )
+
         trajectory = mode_evolution._integrate_scaled_continuous_history(
             rhs,
             initial,
@@ -811,6 +1712,7 @@ class ModeEvolutionTestCase(unittest.TestCase):
             atol=1e-9,
             affine_system=True,
             vectorized_rhs=rhs,
+            method="Radau",
             normalized_rhs=normalized_rhs,
             retain_normalized=True,
         )
@@ -821,19 +1723,585 @@ class ModeEvolutionTestCase(unittest.TestCase):
             * (numpy.exp(-eta) - numpy.exp(-100 * eta))
             / 99.0
         )
-        actual = trajectory.values[1] * trajectory.scales[1]
+        actual = (
+            ScaledArray(trajectory.values[1]) * trajectory.scales[1]
+        ).as_float()
         relative = numpy.max(numpy.abs(actual - expected)) / numpy.max(
             numpy.abs(expected)
         )
         self.assertLess(float(relative), 1e-4)
-        self.assertGreater(numpy.count_nonzero(trajectory.values[0]), 0)
-        self.assertGreater(
-            numpy.count_nonzero(
-                (trajectory.values[0] != 0)
-                & (trajectory.values[0] * trajectory.scales[0] == 0)
-            ),
-            0,
+        physical_driver = (
+            ScaledArray(trajectory.values[0]) * trajectory.scales[0]
+        ).as_float()
+        self.assertTrue(
+            numpy.any((trajectory.values[0] != 0) & (physical_driver == 0))
         )
+
+    def test_scaled_stiff_restart_preserves_event_driven_subnormals(self):
+        """Keep an underflowed driver when a new event activates its output."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        event, end, gain = 0.04, 0.1, 1.0e300
+        integrate = mode_evolution._integrate_scaled_continuous_history
+        for method in ("BDF", "Radau"):
+            for power in (1, 2):
+                for sign in (-1.0, 1.0):
+                    with self.subTest(method=method, power=power, sign=sign):
+                        initial = numpy.array([sign * 5e-323, 0.0])
+
+                        def functions(after_event):
+                            def rhs(_eta, state):
+                                drive = (
+                                    (gain * state[0]) ** power
+                                    if after_event
+                                    else numpy.zeros_like(state[0])
+                                )
+                                return numpy.asarray([-100 * state[0], drive])
+
+                            def scaled_rhs(_eta, state, scales):
+                                factors = (
+                                    scales
+                                    if state.ndim == 1
+                                    else scales[:, None]
+                                )
+                                physical = ScaledArray(state) * factors
+                                drive = (
+                                    (gain * physical[0]) ** power
+                                    if after_event
+                                    else 0 * physical[0]
+                                )
+                                return numpy.asarray(
+                                    [
+                                        (
+                                            -100 * physical[0] / scales[0]
+                                        ).as_float(),
+                                        (drive / scales[1]).as_float(),
+                                    ]
+                                )
+
+                            return rhs, scaled_rhs
+
+                        def solve(after_event, state, grid):
+                            rhs, scaled_rhs = functions(after_event)
+                            return integrate(
+                                rhs,
+                                state,
+                                numpy.asarray(grid),
+                                initial_time_scale=event,
+                                rtol=1e-8,
+                                atol=1e-11,
+                                affine_system=power == 1,
+                                vectorized_rhs=rhs if power == 1 else None,
+                                method=method,
+                                normalized_rhs=scaled_rhs,
+                                retain_normalized=True,
+                            )
+
+                        first = solve(False, initial, (0.0, event))
+                        retained = (
+                            ScaledArray(first.values[:, -1]) * first.scales
+                        )
+                        self.assertNotEqual(retained.mantissa[0], 0.0)
+                        self.assertEqual(retained.as_float()[0], 0.0)
+                        second = solve(True, retained, (event, end))
+                        actual = (
+                            ScaledArray(second.values[1, -1])
+                            * second.scales[1]
+                        ).as_float()
+                        expected = (
+                            (gain * initial[0]) ** power
+                            * (
+                                numpy.exp(-100 * power * event)
+                                - numpy.exp(-100 * power * end)
+                            )
+                            / (100 * power)
+                        )
+                        self.assertNotEqual(expected, 0.0)
+                        self.assertAlmostEqual(
+                            actual / expected, 1.0, places=5
+                        )
+
+    def test_scaled_restart_resolves_indirect_new_event_drive(self):
+        """Propagate post-event scales through a newly coupled zero state."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        gain, event, end = 1e300, 0.04, 0.1
+        initial = numpy.array([5e-323, 0.0, 0.0])
+
+        def solve(state, after_event, eta, method):
+            def rhs(_eta, values):
+                drive = gain * values[0] if after_event else 0 * values[0]
+                return numpy.asarray([-100 * values[0], drive, values[1]])
+
+            def scaled_rhs(_eta, values, scales):
+                factors = scales if values.ndim == 1 else scales[:, None]
+                physical = ScaledArray(values) * factors
+                drive = gain * physical[0] if after_event else 0 * physical[0]
+                return numpy.asarray(
+                    [
+                        (-100 * physical[0] / scales[0]).as_float(),
+                        (drive / scales[1]).as_float(),
+                        (physical[1] / scales[2]).as_float(),
+                    ]
+                )
+
+            return mode_evolution._integrate_scaled_continuous_history(
+                rhs,
+                state,
+                numpy.asarray(eta),
+                initial_time_scale=event,
+                rtol=1e-8,
+                atol=1e-11,
+                affine_system=True,
+                vectorized_rhs=rhs,
+                method=method,
+                normalized_rhs=scaled_rhs,
+                retain_normalized=True,
+            )
+
+        duration = end - event
+        expected = (
+            gain
+            * initial[0]
+            * (
+                numpy.exp(-100 * event) * (duration / 100 - 1 / 10000)
+                + numpy.exp(-100 * end) / 10000
+            )
+        )
+        for method in ("BDF", "Radau"):
+            with self.subTest(method=method):
+                first = solve(initial, False, (0.0, event), method)
+                retained = ScaledArray(first.values[:, -1]) * first.scales
+                self.assertEqual(retained.as_float()[0], 0.0)
+                second = solve(retained, True, (event, end), method)
+                actual = (
+                    ScaledArray(second.values[2, -1]) * second.scales[2]
+                ).as_float()
+                self.assertAlmostEqual(actual / expected, 1.0, places=5)
+
+    def test_scaled_restarts_preserve_a_long_decaying_driver(self):
+        """Retain a decaying state through repeated scale changes."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        seed, rate = 5e-323, 50.0
+        initial = numpy.array([seed])
+
+        def rhs(_eta, state):
+            return -rate * state
+
+        def scaled_rhs(_eta, state, _scales):
+            return -rate * state
+
+        expected = ScaledArray(seed) * numpy.exp(-rate)
+        for method in ("BDF", "Radau"):
+            with self.subTest(method=method):
+                state = initial
+                for index in range(5):
+                    trajectory = (
+                        mode_evolution._integrate_scaled_continuous_history(
+                            rhs,
+                            state,
+                            numpy.array([index / 5, (index + 1) / 5]),
+                            initial_time_scale=0.2,
+                            rtol=1e-8,
+                            atol=1e-11,
+                            affine_system=True,
+                            vectorized_rhs=rhs,
+                            method=method,
+                            normalized_rhs=scaled_rhs,
+                            retain_normalized=True,
+                        )
+                    )
+                    state = (
+                        ScaledArray(trajectory.values[:, -1])
+                        * trajectory.scales
+                    )
+                self.assertEqual(state.as_float()[0], 0.0)
+                self.assertLess(
+                    abs(float((state[0] / expected).as_float()) - 1.0),
+                    1e-4,
+                )
+
+    def test_retained_restart_rejects_unscaled_or_nonfinite_inputs(self):
+        """Do not silently round retained states or accept invalid values."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        def rhs(_eta, state):
+            return state * 0.0
+
+        controls = dict(initial_time_scale=1.0, rtol=1e-6, atol=1e-9)
+        with self.assertRaisesRegex(ValueError, "require a scaled RHS"):
+            mode_evolution._integrate_scaled_continuous_history(
+                rhs, ScaledArray([0.5], [-1100]), [0.0, 1.0], **controls
+            )
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            mode_evolution._integrate_scaled_continuous_history(
+                rhs,
+                ScaledArray([float("nan")]),
+                [0.0, 1.0],
+                normalized_rhs=lambda _t, state, _scales: state,
+                retain_normalized=True,
+                **controls,
+            )
+
+    def test_scaled_restart_accepts_extreme_retained_exponents(self):
+        """Restart without narrowing exponents to machine integers."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        initial = ScaledArray([0.75], numpy.array([-(2**150)], dtype=object))
+
+        def rhs(_eta, _state):
+            raise AssertionError("Retained evolution must use the scaled RHS")
+
+        def scaled_rhs(_eta, state, _scales):
+            return -state
+
+        trajectory = mode_evolution._integrate_scaled_continuous_history(
+            rhs,
+            initial,
+            numpy.array([0.0, 1.0]),
+            initial_time_scale=1.0,
+            rtol=1e-8,
+            atol=1e-11,
+            method="Radau",
+            normalized_rhs=scaled_rhs,
+            retain_normalized=True,
+        )
+        final = ScaledArray(trajectory.values[:, -1]) * trajectory.scales
+        self.assertAlmostEqual(
+            float((final / initial).as_float()[0]), numpy.exp(-1), places=7
+        )
+        self.assertLess(int(final.exponent[0]), -(2**150))
+
+    def test_scaled_restart_propagates_an_underflowed_intermediate(self):
+        """Resolve a newly activated chain before either tiny term rounds."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        initial = ScaledArray([0.5, 0.0, 0.0], [-2200, 0, 0])
+        gain = 1e300
+
+        def rhs(_eta, _state):
+            raise AssertionError("Retained evolution must use the scaled RHS")
+
+        def scaled_rhs(_eta, state, scales):
+            factors = scales if state.ndim == 1 else scales[:, None]
+            physical = ScaledArray(state) * factors
+            terms = (
+                0 * physical[0] / scales[0],
+                gain * physical[0] / scales[1],
+                gain * physical[1] / scales[2],
+            )
+            return ScaledArray(
+                numpy.stack([item.mantissa for item in terms]),
+                numpy.stack([item.exponent for item in terms]),
+            )
+
+        expected = (initial[0] * gain * gain * 0.5).as_float()
+        self.assertGreater(expected, 0.0)
+        for method in ("BDF", "Radau"):
+            with self.subTest(method=method):
+                trajectory = (
+                    mode_evolution._integrate_scaled_continuous_history(
+                        rhs,
+                        initial,
+                        numpy.array([0.0, 1.0]),
+                        initial_time_scale=1.0,
+                        rtol=1e-8,
+                        atol=1e-11,
+                        affine_system=True,
+                        vectorized_rhs=rhs,
+                        method=method,
+                        normalized_rhs=scaled_rhs,
+                        retain_normalized=True,
+                    )
+                )
+                final = (
+                    ScaledArray(trajectory.values[:, -1]) * trajectory.scales
+                )
+                self.assertNotEqual(final.mantissa[1], 0.0)
+                self.assertEqual(final.as_float()[1], 0.0)
+                self.assertAlmostEqual(
+                    final.as_float()[2] / expected, 1.0, places=7
+                )
+
+    def test_retained_restart_resumes_a_bdf_checkpoint(self):
+        """Restore accepted BDF work after starting below binary64 range."""
+
+        import tempfile
+        from pathlib import Path
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            BDFCheckpoint,
+            DurableHistories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        initial = ScaledArray([0.5, 0.0], [-1075, 0])
+        eta = numpy.linspace(0.0, 1.0, 65)
+        calls = [0]
+
+        def rhs(_eta, _state):
+            raise AssertionError("Retained evolution must use the scaled RHS")
+
+        def scaled_rhs(_eta, state, scales):
+            calls[0] += 1
+            factors = scales if state.ndim == 1 else scales[:, None]
+            physical = ScaledArray(state) * factors
+            return numpy.asarray(
+                [
+                    (-physical[0] / scales[0]).as_float(),
+                    (1e300 * physical[0] / scales[1]).as_float(),
+                ]
+            )
+
+        def solve(factory=None):
+            return mode_evolution._integrate_scaled_continuous_history(
+                rhs,
+                initial,
+                eta,
+                initial_time_scale=1.0,
+                rtol=1e-8,
+                atol=1e-11,
+                affine_system=True,
+                vectorized_rhs=rhs,
+                normalized_rhs=scaled_rhs,
+                retain_normalized=True,
+                feature_boundaries=numpy.array([0.153, 0.389, 0.682]),
+                checkpoint_factory=factory,
+                rhs_calls=lambda: calls[0],
+                restore_rhs_calls=lambda value: calls.__setitem__(0, value),
+            )
+
+        class Interrupted(BDFCheckpoint):
+            def due(self):
+                return True
+
+            def record(self, history, evaluated, state):
+                if state["order"] >= 3 and evaluated >= 2:
+                    super().record(history, evaluated, state)
+                    raise RuntimeError("interrupted")
+
+        expected = solve()
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        with tempfile.TemporaryDirectory() as root:
+            store = DurableHistories(Path(root), identity, "cases/test")
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                solve(
+                    lambda *_: Interrupted(
+                        store, ("mode",), interval_seconds=0
+                    )
+                )
+            checkpoint = BDFCheckpoint(store, ("mode",))
+            resumed = solve(lambda *_: checkpoint)
+            self.assertGreater(checkpoint.restored_samples, 0)
+            numpy.testing.assert_array_equal(resumed.values, expected.values)
+            numpy.testing.assert_array_equal(
+                resumed.scales.mantissa, expected.scales.mantissa
+            )
+            numpy.testing.assert_array_equal(
+                resumed.scales.exponent, expected.scales.exponent
+            )
+            output = (
+                ScaledArray(resumed.values[1, -1]) * resumed.scales[1]
+            ).as_float()
+            self.assertGreater(output, 0.0)
+
+    def test_retained_bdf_checkpoint_crosses_coupled_activation(self):
+        """Restore both sides of an event without rounding its tiny driver."""
+
+        import tempfile
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            BDFCheckpoint,
+            DurableHistories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        event, end, gain = 0.04, 0.1, 1e300
+        initial = numpy.array([5e-323, 0.0, 0.0])
+        calls = [0]
+
+        def solve(state, after_event, factory=None):
+            def rhs(_eta, _state):
+                raise AssertionError("Retained evolution requires scaled RHS")
+
+            def scaled_rhs(_eta, values, scales):
+                calls[0] += 1
+                factors = scales if values.ndim == 1 else scales[:, None]
+                physical = ScaledArray(values) * factors
+                drive = gain * physical[0] if after_event else 0 * physical[0]
+                terms = (
+                    -100 * physical[0] / scales[0],
+                    drive / scales[1],
+                    physical[1] / scales[2],
+                )
+                return ScaledArray(
+                    numpy.stack([term.mantissa for term in terms]),
+                    numpy.stack([term.exponent for term in terms]),
+                )
+
+            bounds = (event, end) if after_event else (0.0, event)
+            return mode_evolution._integrate_scaled_continuous_history(
+                rhs,
+                state,
+                numpy.linspace(*bounds, 65),
+                initial_time_scale=event,
+                rtol=1e-8,
+                atol=1e-11,
+                affine_system=True,
+                vectorized_rhs=rhs,
+                normalized_rhs=scaled_rhs,
+                retain_normalized=True,
+                checkpoint_factory=factory,
+                rhs_calls=lambda: calls[0],
+                restore_rhs_calls=lambda value: calls.__setitem__(0, value),
+            )
+
+        class Interrupted(BDFCheckpoint):
+            def due(self):
+                return True
+
+            def record(self, history, evaluated, state):
+                if state["order"] >= 3 and evaluated >= 2:
+                    super().record(history, evaluated, state)
+                    raise RuntimeError("interrupted")
+
+        before = solve(initial, False)
+        event_state = ScaledArray(before.values[:, -1]) * before.scales
+        self.assertNotEqual(event_state.mantissa[0], 0.0)
+        self.assertEqual(event_state.as_float()[0], 0.0)
+        after = solve(event_state, True)
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        with tempfile.TemporaryDirectory() as root:
+            store = DurableHistories(Path(root), identity, "cases/coupled")
+            resumed_event = None
+            for label, state, active, expected in (
+                ("before", initial, False, before),
+                ("after", event_state, True, after),
+            ):
+                with self.subTest(segment=label):
+                    if active:
+                        self.assertIsNotNone(resumed_event)
+                        state = resumed_event
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        solve(
+                            state,
+                            active,
+                            lambda *_: Interrupted(
+                                store, (label,), interval_seconds=0
+                            ),
+                        )
+                    checkpoint = BDFCheckpoint(store, (label,))
+                    resumed = solve(state, active, lambda *_: checkpoint)
+                    self.assertGreater(checkpoint.restored_samples, 0)
+                    numpy.testing.assert_array_equal(
+                        resumed.values, expected.values
+                    )
+                    numpy.testing.assert_array_equal(
+                        resumed.scales.mantissa, expected.scales.mantissa
+                    )
+                    numpy.testing.assert_array_equal(
+                        resumed.scales.exponent, expected.scales.exponent
+                    )
+                    if not active:
+                        resumed_event = (
+                            ScaledArray(resumed.values[:, -1]) * resumed.scales
+                        )
+                        numpy.testing.assert_array_equal(
+                            resumed_event.mantissa, event_state.mantissa
+                        )
+                        numpy.testing.assert_array_equal(
+                            resumed_event.exponent, event_state.exponent
+                        )
+        duration = end - event
+        expected_output = (
+            gain
+            * initial[0]
+            * (
+                numpy.exp(-100 * event) * (duration / 100 - 1 / 10000)
+                + numpy.exp(-100 * end) / 10000
+            )
+        )
+        output = (
+            ScaledArray(after.values[2, -1]) * after.scales[2]
+        ).as_float()
+        self.assertAlmostEqual(output / expected_output, 1.0, places=5)
+
+    def test_scaled_radau_handles_nonlinear_subnormal_drive(self):
+        """Compare a nonlinear retained-scale solve with its analytic curve."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        eta = numpy.linspace(0.0, 0.1, 17)
+        initial = numpy.array([float(5e-323), 0.0])
+        gain = 1.0e300
+
+        def rhs(_eta, state):
+            return numpy.array(
+                [-100.0 * state[0], (gain * state[0]) ** 2 - state[1]]
+            )
+
+        def normalized_rhs(_eta, state, scales):
+            factor = scales if state.ndim == 1 else scales[:, None]
+            physical = ScaledArray(state) * ScaledArray(factor)
+            amplified = gain * physical[0]
+            return numpy.asarray(
+                [
+                    (-100.0 * physical[0] / scales[0]).as_float(),
+                    (
+                        (amplified * amplified - physical[1]) / scales[1]
+                    ).as_float(),
+                ]
+            )
+
+        trajectory = mode_evolution._integrate_scaled_continuous_history(
+            rhs,
+            initial,
+            eta,
+            initial_time_scale=0.1,
+            rtol=1e-6,
+            atol=1e-9,
+            affine_system=False,
+            method="Radau",
+            normalized_rhs=normalized_rhs,
+            retain_normalized=True,
+        )
+        expected = (
+            (gain * initial[0]) ** 2
+            * (numpy.exp(-eta) - numpy.exp(-200 * eta))
+            / 199.0
+        )
+        actual = (
+            ScaledArray(trajectory.values[1]) * trajectory.scales[1]
+        ).as_float()
+        relative = numpy.max(numpy.abs(actual - expected)) / numpy.max(
+            numpy.abs(expected)
+        )
+        self.assertLess(float(relative), 1e-4)
 
     def test_scaled_initial_drive_detects_underflowed_intermediate(self):
         """Choose a driven scale before a small product is amplified."""
@@ -870,12 +2338,188 @@ class ModeEvolutionTestCase(unittest.TestCase):
             normalized_rhs=normalized_rhs,
             retain_normalized=True,
         )
-        self.assertAlmostEqual(trajectory.scales[1] / 1e-101, 1.0)
+        self.assertAlmostEqual((trajectory.scales[1] / 1e-101).as_float(), 1.0)
         self.assertAlmostEqual(
-            trajectory.values[1, -1] * trajectory.scales[1] / 1e-101,
+            (
+                trajectory.values[1, -1] * trajectory.scales[1] / 1e-101
+            ).as_float(),
             1.0,
             places=5,
         )
+
+    def test_normalized_scale_propagation_retains_unrepresentable_drives(self):
+        """Resolve tiny driven states before their later amplification."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        tiny = numpy.nextafter(0.0, 1.0)
+        gain = math.ldexp(1.0, 1023)
+        eta = numpy.linspace(0.0, 1.0, 5)
+
+        def rhs(_eta, state):
+            return numpy.array(
+                [numpy.zeros_like(state[0]), gain * state[0], gain * state[1]]
+            )
+
+        for sign, varying in ((1.0, False), (-1.0, False), (1.0, True)):
+            with self.subTest(sign=sign, varying=varying):
+
+                def normalized_rhs(time, state, scales):
+                    factor = ScaledArray(scales)
+                    if state.ndim == 2:
+                        factor = factor[:, None]
+                    physical = ScaledArray(state) * factor
+                    source = (
+                        ScaledArray(numpy.ones_like(state[0]))
+                        * ScaledArray(tiny)
+                        * tiny
+                        * (0.5 * sign * (1.0 + time if varying else 1.0))
+                    )
+                    rows = (source, gain * physical[0], gain * physical[1])
+                    rows = tuple(
+                        value / factor[index]
+                        for index, value in enumerate(rows)
+                    )
+                    return ScaledArray(
+                        numpy.stack([value.mantissa for value in rows]),
+                        numpy.stack([value.exponent for value in rows]),
+                    )
+
+                trajectory = (
+                    mode_evolution._integrate_scaled_continuous_history(
+                        rhs,
+                        numpy.zeros(3),
+                        eta,
+                        initial_time_scale=1.0,
+                        rtol=1e-6,
+                        atol=1e-9,
+                        affine_system=True,
+                        normalized_rhs=normalized_rhs,
+                        retain_normalized=True,
+                    )
+                )
+                expected = (
+                    sign
+                    * math.ldexp(1.0, -103)
+                    * (5.0 / 24.0 if varying else 1.0 / 6.0)
+                )
+                actual = (
+                    ScaledArray(trajectory.values[2, -1])
+                    * trajectory.scales[2]
+                ).as_float()
+                self.assertEqual(trajectory.scales[0].as_float(), 0.0)
+                self.assertNotEqual(trajectory.scales[0].mantissa, 0.0)
+                self.assertLess(abs(actual - expected) / abs(expected), 1e-4)
+
+    def test_normalized_initial_state_rejects_unrepresentable_coordinate(self):
+        """Do not silently erase initial data when normalizing it."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            ScaledArray,
+        )
+
+        def normalized_rhs(_eta, _state, scales):
+            return ScaledArray([2.0]) / ScaledArray(scales)
+
+        with self.assertRaisesRegex(ValueError, "initial state underflowed"):
+            mode_evolution._integrate_scaled_continuous_history(
+                lambda _eta, state: numpy.full_like(state, 2.0),
+                numpy.array([numpy.nextafter(0.0, 1.0)]),
+                numpy.array([0.0, 1.0]),
+                initial_time_scale=1.0,
+                rtol=1e-6,
+                atol=1e-9,
+                normalized_rhs=normalized_rhs,
+                retain_normalized=True,
+            )
+
+    def test_normalized_affine_jacobian_uses_guarded_structure(self):
+        """Grouped normalized probes retain the original BDF trajectory."""
+
+        from copernican.lib.likelihoods.cmb.runtime import jacobian_structure
+        from copernican.lib.perturbation_contract import (
+            _compile_expression_plan,
+        )
+
+        count = 16
+        slots = tuple(
+            SimpleNamespace(
+                variable=f"x{index}", order=0, wrt="eta", index=index
+            )
+            for index in range(count)
+        )
+        equations = tuple(
+            SimpleNamespace(
+                state_index=index,
+                wrt="eta",
+                compiled_rhs=_compile_expression_plan(f"-x{index}"),
+                promote_from_index=None,
+            )
+            for index in range(count)
+        )
+        structure = jacobian_structure.compile_declared_jacobian_structure(
+            state_slots=slots,
+            value_steps=(),
+            derivative_steps=(),
+            equation_steps=equations,
+            collision_runtimes=(),
+            base_names=(),
+            suppressed_names=(),
+            affine_system=True,
+        )
+        self.assertIsNotNone(structure)
+        self.assertEqual(structure.group_count, 1)
+        rates = numpy.linspace(0.1, 1.6, count)
+
+        def rhs(_eta, state):
+            factor = rates if state.ndim == 1 else rates[:, None]
+            return -factor * state
+
+        def normalized_rhs(eta, state, _scales):
+            return rhs(eta, state)
+
+        args = (rhs, numpy.linspace(0.1, 1.6, count), numpy.linspace(0, 1, 9))
+        options = {
+            "initial_time_scale": 0.1,
+            "rtol": 1e-6,
+            "atol": 1e-9,
+            "affine_system": True,
+            "vectorized_rhs": rhs,
+            "normalized_rhs": normalized_rhs,
+            "retain_normalized": True,
+        }
+        baseline = mode_evolution._integrate_scaled_continuous_history(
+            *args, **options
+        )
+        with mock.patch.object(
+            mode_evolution,
+            "evaluate_colored_jacobian",
+            wraps=mode_evolution.evaluate_colored_jacobian,
+        ) as grouped:
+            actual = mode_evolution._integrate_scaled_continuous_history(
+                *args, jacobian_structure=structure, **options
+            )
+        self.assertGreater(grouped.call_count, 0)
+        numpy.testing.assert_array_equal(actual.values, baseline.values)
+        numpy.testing.assert_array_equal(
+            actual.scales.mantissa, baseline.scales.mantissa
+        )
+        numpy.testing.assert_array_equal(
+            actual.scales.exponent, baseline.scales.exponent
+        )
+        with mock.patch.object(
+            mode_evolution,
+            "evaluate_colored_jacobian",
+            side_effect=AssertionError("non-affine route used grouped probes"),
+        ):
+            fallback = mode_evolution._integrate_scaled_continuous_history(
+                *args,
+                **{**options, "affine_system": False},
+                jacobian_structure=structure,
+            )
+        self.assertTrue(numpy.all(numpy.isfinite(fallback.values)))
 
     def test_affine_continuous_jacobian_preserves_tiny_forced_stiff_states(
         self,
@@ -1742,6 +3386,76 @@ class ModeEvolutionTestCase(unittest.TestCase):
                 requested_spectra=("TT",),
             )
 
+    def test_collision_midpoint_dispatches_declared_rhs_and_operator(self):
+        """Use declared operators and preserve inactive-step fallbacks."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._speedup_contract(
+            test_cmb._declared_scalar_hierarchy_contract()
+        )
+        raw["numerical"].update(k_sample_count=4, k_max=0.03)
+        contract = test_cmb._prepare_declared_contract(raw)
+        original_step = mode_evolution._forced_collision_midpoint_step
+
+        def capture(initial, eta, **kwargs):
+            collision_midpoint = kwargs["collision_midpoint"]
+            self.assertIsNotNone(collision_midpoint)
+            inactive = numpy.array([False])
+            index = int(numpy.flatnonzero(~kwargs["active_intervals"][0])[0])
+            required = kwargs["required_substeps"]
+            required[0, index] = 64
+            options = {
+                "step_index": index,
+                "left": 0.0,
+                "right": 1.0 / 128,
+                "dt": (eta[index + 1] - eta[index]) / 128,
+                "active": inactive,
+            }
+            active_options = dict(options, active=numpy.array([True]))
+            self.assertEqual(
+                collision_midpoint(initial, **active_options), (None, 0)
+            )
+            tiny = initial.copy()
+            tiny[0, 0] = numpy.nextafter(0.0, 1.0)
+            self.assertEqual(collision_midpoint(tiny, **options), (None, 0))
+
+            def exercise_callbacks(state, **step_options):
+                evaluate_rhs = step_options["rhs"]
+                evaluate_operator = step_options["operator"]
+                self.assertEqual(evaluate_rhs(0.0, state).shape, state.shape)
+                self.assertTrue(
+                    numpy.all(numpy.isfinite(evaluate_operator(0.0)[0]))
+                )
+                return original_step(state, **step_options)
+
+            with mock.patch.object(
+                mode_evolution,
+                "_forced_collision_midpoint_step",
+                side_effect=exercise_callbacks,
+            ):
+                candidate, stages = collision_midpoint(initial, **options)
+            self.assertEqual(stages, 3)
+            self.assertEqual(candidate.shape, initial.shape)
+            self.assertTrue(numpy.all(numpy.isfinite(candidate)))
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cache.clear_cmb_caches)
+        test_cmb.cache.clear_cmb_caches()
+        with (
+            mock.patch.object(
+                mode_evolution, "_integrate_batched_rk4", side_effect=capture
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (2,),
+                source_probe=(0.001,),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+
     def test_batch_record_checks_projected_collision_invariants_once(self):
         """Recorded fast projections validate their collision rule once."""
 
@@ -1940,14 +3654,23 @@ class ModeEvolutionTestCase(unittest.TestCase):
                     ),
                 )
             )
-            for name, wave in (
-                ("low", 0.001),
-                ("same", 0.0011),
-                ("high", 0.03),
-            ):
-                observed[name] = runtime.mode_grids_for_k(
-                    wave, evolution_sample_count_override=80
-                )[0]["eta"].copy()
+            observed["sampling_counts"] = []
+            with mock.patch.object(
+                mode_evolution,
+                "sample_eta_background_grids",
+                wraps=mode_evolution.sample_eta_background_grids,
+            ) as sample_eta_background_grids:
+                for name, wave in (
+                    ("low", 0.001),
+                    ("same", 0.0011),
+                    ("high", 0.03),
+                ):
+                    observed[name] = runtime.mode_grids_for_k(
+                        wave, evolution_sample_count_override=80
+                    )[0]["eta"].copy()
+                    observed["sampling_counts"].append(
+                        sample_eta_background_grids.call_count
+                    )
             observed["tolerance"] = (
                 inputs.adaptive_controls.evolution_relative_tolerance
             )
@@ -1973,12 +3696,87 @@ class ModeEvolutionTestCase(unittest.TestCase):
                 workload="fixed_parameter_diagnostic",
             )
         numpy.testing.assert_array_equal(observed["low"], observed["same"])
+        self.assertEqual(*observed["sampling_counts"][:2])
         self.assertLess(len(observed["low"]), len(observed["high"]))
         for name, wave in (("low", 0.001), ("high", 0.03)):
             self.assertLessEqual(
                 wave * numpy.max(numpy.diff(observed[name])),
                 numpy.sqrt(observed["tolerance"]) * 128 / 80 * (1 + 1e-12),
             )
+
+    def test_wave_features_remain_independent_with_shared_base_grid(self):
+        """Two waves in one cohort keep distinct declared feature nodes."""
+
+        from copernican.lib.perturbation_contract import (
+            _compile_expression_plan,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._speedup_contract(
+            test_cmb._declared_scalar_hierarchy_contract()
+        )
+        contract = test_cmb._prepare_declared_contract(raw)
+        observed = {}
+
+        def capture(inputs):
+            slots = list(inputs.execution_plan.equation_slot_plans)
+            slots[0] = replace(
+                slots[0],
+                compiled_rhs=_compile_expression_plan(
+                    "exp(-((eta-5000-100000*k)/0.01)**2)"
+                ),
+            )
+            plan = replace(
+                inputs.execution_plan, equation_slot_plans=tuple(slots)
+            )
+            controls = replace(
+                inputs.adaptive_controls,
+                evolution_enabled=True,
+                evolution_minimum_nodes=128,
+            )
+            runtime = mode_evolution.build_declared_mode_evolution(
+                replace(
+                    inputs, execution_plan=plan, adaptive_controls=controls
+                )
+            )
+            observed["calls"] = []
+            with mock.patch.object(
+                mode_evolution,
+                "sample_eta_background_grids",
+                wraps=mode_evolution.sample_eta_background_grids,
+            ) as sample_eta_background_grids:
+                for wave in (0.001, 0.0011):
+                    observed[wave] = runtime.mode_grids_for_k(
+                        wave, evolution_sample_count_override=80
+                    )[0]["eta"].copy()
+                    observed["calls"].append(
+                        sample_eta_background_grids.call_count
+                    )
+            raise _ModeHistoryCaptured()
+
+        self.addCleanup(test_cmb.cmb_execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                test_cmb.cmb_execution,
+                "build_declared_mode_evolution",
+                side_effect=capture,
+            ),
+            self.assertRaises(_ModeHistoryCaptured),
+        ):
+            test_cmb.cmb_execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                source_probe=(0.001, 0.0011),
+                requested_spectra=("TT",),
+                performance_timer=test_cmb.cmb_execution.PhaseTimer(),
+            )
+        for wave in (0.001, 0.0011):
+            self.assertLess(
+                numpy.min(abs(observed[wave] - (5000 + 100000 * wave))),
+                0.001,
+            )
+        self.assertFalse(numpy.array_equal(observed[0.001], observed[0.0011]))
+        self.assertEqual(observed["calls"][1] - observed["calls"][0], 1)
 
     def test_promoted_final_native_ladder_keeps_coarse_and_fine_ordered(self):
         """Background seeding cannot invert or freeze the evolution ladder."""
@@ -2277,6 +4075,40 @@ class ModeEvolutionTestCase(unittest.TestCase):
                     rtol=2e-6,
                     atol=1e-8,
                 )
+
+    def test_continuous_bdf_initializes_unused_difference_rows(self):
+        """An uncheckpointed BDF solve cannot read uninitialized rows."""
+
+        from scipy.integrate import BDF
+
+        eta = numpy.linspace(0.0, 1.0, 11)
+
+        def rhs(epoch, state):
+            return -state
+
+        def integrate():
+            return mode_evolution._integrate_scaled_continuous_history(
+                rhs,
+                numpy.array([1.0]),
+                eta,
+                initial_time_scale=1.0,
+                rtol=1e-6,
+                atol=1e-9,
+            )
+
+        expected = integrate()
+        constructor = BDF.__init__
+
+        def poison_unused_rows(solver, *args, **kwargs):
+            constructor(solver, *args, **kwargs)
+            solver.D[2:].view(numpy.uint64)[:] = 0x7FF0000000000001
+
+        with (
+            mock.patch.object(BDF, "__init__", new=poison_unused_rows),
+            numpy.errstate(invalid="raise"),
+        ):
+            actual = integrate()
+        numpy.testing.assert_array_equal(actual, expected)
 
     def test_continuous_callbacks_match_independent_normalized_generator(self):
         """BDF receives the physical derivative and Jacobian in new units."""

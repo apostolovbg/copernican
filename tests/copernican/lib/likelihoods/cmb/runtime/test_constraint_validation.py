@@ -99,6 +99,70 @@ class ConstraintValidationTestCase(unittest.TestCase):
         self.assertLessEqual(context.peak_live, 4)
         self.assertLessEqual(context.cached_bytes, context.cache_limit)
 
+    def test_conservation_rules_keep_raw_graph_rows_bounded(self):
+        """Rule evaluation must not materialize evicted raw graph rows."""
+
+        from copernican.lib.likelihoods.cmb.runtime import evolution
+
+        grid = numpy.linspace(0.0, 1.0, 1024)
+        names = [f"value_{index}" for index in range(64)]
+        steps = tuple(
+            SimpleNamespace(
+                output_name=name,
+                dependencies=("seed",),
+                compiled_expression=SimpleNamespace(expression="seed*0.1"),
+            )
+            for name in names
+        )
+        plan = SimpleNamespace(
+            value_steps=steps,
+            derivative_steps=(),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+
+        class TrackingGraph(evolution._BoundedRawGraphContext):
+            def __init__(self):
+                super().__init__({"seed": grid}, plan, grid, cache_bytes=16384)
+                self.references = []
+                self.peak_live = 0
+
+            def __getitem__(self, name):
+                value = super().__getitem__(name)
+                if name in names:
+                    self.references.append(weakref.ref(value))
+                    self.peak_live = max(
+                        self.peak_live,
+                        sum(ref() is not None for ref in self.references),
+                    )
+                return value
+
+        context = TrackingGraph()
+        evolution._resolve_declared_graph_context(
+            context, None, eta_grid=grid, execution_plan=plan
+        )
+        context.references.clear()
+        context.peak_live = 0
+        rules = {
+            name: SimpleNamespace(
+                kind="absolute_max",
+                dependencies=(name,),
+                compiled_expression=SimpleNamespace(expression=name),
+                tolerance=1.0,
+            )
+            for name in names
+        }
+        perturbations = SimpleNamespace(conservation_rules=rules)
+        constraint_validation._validate_declared_conservation_rules(
+            perturbation_data=perturbations, context=context, k_value=1.0
+        )
+        self.assertLessEqual(context.peak_live, 4)
+        self.assertLessEqual(context.cached_bytes, context.cache_limit)
+        rules[names[-1]].tolerance = 0.01
+        with self.assertRaisesRegex(ValueError, "exceeded tolerance"):
+            constraint_validation._validate_declared_conservation_rules(
+                perturbation_data=perturbations, context=context, k_value=1.0
+            )
+
     def test_scalar_constraint_acceptance_is_resolution_aware(
         self,
     ) -> None:

@@ -28,8 +28,10 @@ from ....model_adapter import (
 # Leave disabled until the complete normalized source and reuse path passes
 # the declared acceptance checks. A version identifies the active algorithm.
 _NORMALIZED_BDF_VERSION: str | None = None
+_NORMALIZED_BDF_SCALE_SCHEMA = "retained-exponent-scales-v3"
 
 _EXPONENT_OBJECT_THRESHOLD = 1 << 60
+_HISTORY_FINITE_BLOCK_CELLS = 1_000_000
 _FUNCTIONS = {
     "absolute": "fabs",
     "arccos": "acos",
@@ -66,10 +68,22 @@ def _integer_exponents(values: Any) -> numpy.ndarray:
     return array.astype(numpy.int64, copy=False)
 
 
+def _safe_scalar_exponent(value: Any) -> Any:
+    """Promote an extreme scalar before NumPy combines it with an array."""
+
+    if isinstance(value, (int, numpy.integer)) and (
+        abs(int(value)) > _EXPONENT_OBJECT_THRESHOLD
+    ):
+        return numpy.asarray(int(value), dtype=object)
+    return value
+
+
 def _normalize(mantissa: Any, exponent: Any) -> tuple[Any, Any]:
     """Normalize the mantissa and retain ordinary binary64 overflow."""
 
-    if numpy.ndim(mantissa) == 0 and numpy.ndim(exponent) == 0:
+    if (isinstance(mantissa, (int, float)) and isinstance(exponent, int)) or (
+        numpy.ndim(mantissa) == 0 and numpy.ndim(exponent) == 0
+    ):
         value, power = float(mantissa), int(exponent)
         if value == 0.0 or not math.isfinite(value):
             return value, 0
@@ -106,6 +120,17 @@ class ScaledArray:
     def __init__(self, mantissa: Any, exponent: Any = 0):
         """Normalize one scalar or broadcastable array of values."""
 
+        if isinstance(mantissa, ScaledArray):
+            if isinstance(mantissa.exponent, int) and isinstance(
+                exponent, int
+            ):
+                exponent = mantissa.exponent + exponent
+            else:
+                exponent = numpy.add(
+                    _safe_scalar_exponent(mantissa.exponent),
+                    _integer_exponents(exponent),
+                )
+            mantissa = mantissa.mantissa
         self.mantissa, self.exponent = _normalize(mantissa, exponent)
 
     @classmethod
@@ -150,7 +175,9 @@ class ScaledArray:
         """Add aligned binary64 mantissas in the original operand order."""
 
         right = ScaledArray.from_value(other)
-        if numpy.ndim(self.mantissa) == numpy.ndim(right.mantissa) == 0:
+        if isinstance(self.mantissa, float) and isinstance(
+            right.mantissa, float
+        ):
             left_value, right_value = self.mantissa, right.mantissa
             if not math.isfinite(left_value) or not math.isfinite(right_value):
                 return ScaledArray(left_value + right_value)
@@ -169,7 +196,10 @@ class ScaledArray:
             )
             return ScaledArray(left_value + right_value, common)
         left, right_value, left_exp, right_exp = numpy.broadcast_arrays(
-            self.mantissa, right.mantissa, self.exponent, right.exponent
+            self.mantissa,
+            right.mantissa,
+            _safe_scalar_exponent(self.exponent),
+            _safe_scalar_exponent(right.exponent),
         )
         special = ~numpy.isfinite(left) | ~numpy.isfinite(right_value)
         both_zero = (left == 0.0) & (right_value == 0.0)
@@ -203,10 +233,20 @@ class ScaledArray:
         """Multiply mantissas before normalizing the combined exponent."""
 
         right = ScaledArray.from_value(other)
+        if isinstance(self.mantissa, float) and isinstance(
+            right.mantissa, float
+        ):
+            return ScaledArray(
+                self.mantissa * right.mantissa,
+                self.exponent + right.exponent,
+            )
         with numpy.errstate(all="ignore"):
             return ScaledArray(
                 numpy.multiply(self.mantissa, right.mantissa),
-                numpy.add(self.exponent, right.exponent),
+                numpy.add(
+                    _safe_scalar_exponent(self.exponent),
+                    _safe_scalar_exponent(right.exponent),
+                ),
             )
 
     def __rmul__(self, other: Any) -> ScaledArray:
@@ -218,10 +258,22 @@ class ScaledArray:
         """Divide mantissas while retaining their exponent difference."""
 
         right = ScaledArray.from_value(other)
+        if (
+            isinstance(self.mantissa, float)
+            and isinstance(right.mantissa, float)
+            and right.mantissa != 0.0
+        ):
+            return ScaledArray(
+                self.mantissa / right.mantissa,
+                self.exponent - right.exponent,
+            )
         with numpy.errstate(all="ignore"):
             return ScaledArray(
                 numpy.divide(self.mantissa, right.mantissa),
-                numpy.subtract(self.exponent, right.exponent),
+                numpy.subtract(
+                    _safe_scalar_exponent(self.exponent),
+                    _safe_scalar_exponent(right.exponent),
+                ),
             )
 
     def __rtruediv__(self, other: Any) -> ScaledArray:
@@ -267,6 +319,99 @@ class ScaledArray:
         return NotImplemented
 
 
+def encode_scale_exponents(exponents: Any) -> numpy.ndarray:
+    """Encode arbitrary integer scale exponents as exact numeric bytes."""
+
+    values = numpy.asarray(exponents)
+    if (
+        values.ndim != 1
+        or not values.size
+        or any(
+            not isinstance(value, (int, numpy.integer))
+            or isinstance(value, (bool, numpy.bool_))
+            for value in values
+        )
+    ):
+        raise ValueError("Normalized scale exponents must be a vector")
+    encoded = bytearray((1,))
+    for raw in values:
+        value = int(raw)
+        encoded.append(int(value < 0))
+        magnitude = abs(value)
+        length = (magnitude.bit_length() + 7) // 8
+        remaining = length
+        while remaining >= 128:
+            encoded.append((remaining & 127) | 128)
+            remaining >>= 7
+        encoded.append(remaining)
+        encoded.extend(magnitude.to_bytes(length, "big"))
+    return numpy.frombuffer(bytes(encoded), dtype=numpy.uint8).astype(float)
+
+
+def decode_scale_exponents(values: Any, count: int) -> numpy.ndarray:
+    """Read exactly encoded scale exponents without pickle or truncation."""
+
+    encoded = numpy.asarray(values)
+    if (
+        encoded.ndim != 1
+        or not encoded.size
+        or encoded.dtype.kind not in "biuf"
+        or not numpy.all(numpy.isfinite(encoded))
+        or numpy.any(encoded < 0)
+        or numpy.any(encoded > 255)
+        or numpy.any(encoded != numpy.floor(encoded))
+    ):
+        raise ValueError("Normalized scale exponents are invalid")
+    encoded_bytes = bytes(encoded.astype(numpy.uint8))
+    if encoded_bytes[0] != 1:
+        raise ValueError("Normalized scale exponents are invalid")
+    position = 1
+    decoded = []
+    for _ in range(count):
+        if position >= len(encoded_bytes):
+            raise ValueError("Normalized scale exponents are invalid")
+        sign = encoded_bytes[position]
+        position += 1
+        if sign > 1:
+            raise ValueError("Normalized scale exponents are invalid")
+        length = 0
+        shift = 0
+        while True:
+            if position >= len(encoded_bytes):
+                raise ValueError("Normalized scale exponents are invalid")
+            byte = encoded_bytes[position]
+            position += 1
+            length |= (byte & 127) << shift
+            if length > len(encoded_bytes):
+                raise ValueError("Normalized scale exponents are invalid")
+            if not byte & 128:
+                if shift and byte == 0:
+                    raise ValueError("Normalized scale exponents are invalid")
+                break
+            shift += 7
+            if shift > len(encoded_bytes).bit_length() + 7:
+                raise ValueError("Normalized scale exponents are invalid")
+        if length > len(encoded_bytes) - position or (
+            length and encoded_bytes[position] == 0
+        ):
+            raise ValueError("Normalized scale exponents are invalid")
+        magnitude = int.from_bytes(
+            encoded_bytes[position : position + length], "big"
+        )
+        position += length
+        if sign and magnitude == 0:
+            raise ValueError("Normalized scale exponents are invalid")
+        decoded.append(-magnitude if sign else magnitude)
+    if position != len(encoded_bytes):
+        raise ValueError("Normalized scale exponents are invalid")
+    dtype = (
+        object
+        if any(abs(value) > _EXPONENT_OBJECT_THRESHOLD for value in decoded)
+        else numpy.int64
+    )
+    return numpy.asarray(decoded, dtype=dtype)
+
+
 class NormalizedHistories(Mapping[str, ScaledArray]):
     """Keep one normalized history per state with its positive scale."""
 
@@ -277,17 +422,26 @@ class NormalizedHistories(Mapping[str, ScaledArray]):
             str(name): numpy.asarray(values, dtype=float)
             for name, values in histories.items()
         }
-        self.scales = numpy.asarray(scales, dtype=float)
+        self.scales = ScaledArray.from_value(scales)
         if (
             not self.normalized
             or len(self.normalized) != len(histories)
-            or self.scales.shape != (len(self.normalized),)
-            or not numpy.all(numpy.isfinite(self.scales))
-            or numpy.any(self.scales <= 0.0)
+            or numpy.shape(self.scales.mantissa) != (len(self.normalized),)
+            or not numpy.all(numpy.isfinite(self.scales.mantissa))
+            or numpy.any(self.scales.mantissa <= 0.0)
             or any(
                 values.ndim != 1
                 or not values.size
-                or not numpy.all(numpy.isfinite(values))
+                or not all(
+                    numpy.all(
+                        numpy.isfinite(
+                            values[start : start + _HISTORY_FINITE_BLOCK_CELLS]
+                        )
+                    )
+                    for start in range(
+                        0, values.size, _HISTORY_FINITE_BLOCK_CELLS
+                    )
+                )
                 for values in self.normalized.values()
             )
             or len({values.shape for values in self.normalized.values()}) != 1
@@ -301,9 +455,7 @@ class NormalizedHistories(Mapping[str, ScaledArray]):
         """Return a state without rounding its scaled samples to float64."""
 
         index = self._indices[name]
-        return ScaledArray(self.normalized[name]) * ScaledArray(
-            self.scales[index]
-        )
+        return ScaledArray(self.normalized[name]) * self.scales[index]
 
     def with_scaled_history(
         self, name: str, values: ScaledArray
@@ -322,9 +474,9 @@ class NormalizedHistories(Mapping[str, ScaledArray]):
             if numpy.any(nonzero)
             else 0
         )
-        scale = numpy.ldexp(1.0, min(1023, max(-1074, exponent)))
-        normalized = physical_array(values / ScaledArray(scale))
-        reconstructed = ScaledArray(normalized) * ScaledArray(scale)
+        scale = ScaledArray(0.5, min(1023, exponent) + 1)
+        normalized = physical_array(values / scale)
+        reconstructed = ScaledArray(normalized) * scale
         if (
             not numpy.all(numpy.isfinite(normalized))
             or not numpy.array_equal(reconstructed.mantissa, values.mantissa)
@@ -338,8 +490,13 @@ class NormalizedHistories(Mapping[str, ScaledArray]):
         result = object.__new__(type(self))
         result.normalized = dict(self.normalized)
         result.normalized[name] = normalized
-        result.scales = self.scales.copy()
-        result.scales[index] = scale
+        mantissas = numpy.asarray(self.scales.mantissa).copy()
+        exponents = numpy.asarray(self.scales.exponent).copy()
+        if numpy.asarray(scale.exponent).dtype.kind == "O":
+            exponents = exponents.astype(object)
+        mantissas[index] = scale.mantissa
+        exponents[index] = scale.exponent
+        result.scales = ScaledArray(mantissas, exponents)
         result._indices = dict(self._indices)
         return result
 

@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-from dataclasses import fields
+from builtins import id as object_identity
+from dataclasses import dataclass, fields
 from time import perf_counter
 from typing import Any, Iterable, Mapping
 
@@ -73,6 +74,7 @@ from .convergence import (
     evaluate_spectrum_refinement,
     resolve_declared_numerical_envelope,
     resolve_production_scalar_convergence,
+    tighter_continuous_tolerances,
 )
 from .error_budget import (
     NativeSourceProbe,
@@ -90,6 +92,7 @@ from .evidence import (
     publish_completed_cmb_products,
 )
 from .evolution import (
+    _FORCED_COLLISION_MIDPOINT_VERSION,
     _NEUTRINO_TEMPERATURE_EV_PER_K,
     _compile_declared_perturbation_contract,
     _compile_equation_program,
@@ -99,6 +102,7 @@ from .evolution import (
     describe_declared_execution_schedule,
     prepare_runtime_assets,
 )
+from .history_store import _mapped_history_root
 from .line_of_sight import (
     build_phase_aware_projection_ladder,
     sample_eta_background_grids,
@@ -139,8 +143,77 @@ from .spectrum_projection import (
     _slice_projection_kernel_batch,
     project_interpolated_source_histories,
 )
+from .time_features import (
+    _DECLARED_TIME_FEATURE_VERSION,
+    compile_declared_time_features,
+    refine_declared_time_grid,
+    resolve_declared_time_features,
+    shadowed_time_parameters,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+_ODE_RETRY_RESIDENT_LIMIT_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _ODERetryCandidate:
+    """One request-owned trajectory without a borrowed certificate."""
+
+    key: tuple[Any, ...]
+    eta: numpy.ndarray
+    histories: Mapping[str, Any]
+    initial_state: numpy.ndarray
+
+
+def _hold_ode_retry_candidate(state, key, sink, *, replace=False):
+    """Keep one existing trajectory without making another disk copy."""
+
+    if state is None or (state.get("candidate") is not None and not replace):
+        return
+    if replace:
+        state["candidate"] = None
+    histories = sink["evolution_histories"]
+    vectors = (
+        tuple(histories.normalized.values())
+        if isinstance(histories, scaled_arithmetic.NormalizedHistories)
+        else tuple(histories.values())
+    )
+    if not vectors:
+        return
+    root = _mapped_history_root(vectors[0])
+    mapped = root is not None and all(
+        _mapped_history_root(value) is root for value in vectors
+    )
+    eta = numpy.asarray(sink["evolution_eta"])
+    initial = numpy.asarray(sink["initial_state"])
+    retained = (*vectors, eta, initial)
+    if isinstance(histories, scaled_arithmetic.NormalizedHistories):
+        retained += (histories.scales.mantissa, histories.scales.exponent)
+    # Views retain their complete backing allocations, not just their slices.
+    owners = {}
+    for value in retained:
+        if mapped and _mapped_history_root(value) is root:
+            continue
+        owner = value
+        while True:
+            if isinstance(owner, numpy.ndarray) and owner.base is not None:
+                owner = owner.base
+            elif isinstance(owner, memoryview):
+                owner = owner.obj
+            else:
+                break
+        if isinstance(owner, numpy.ndarray):
+            owners[object_identity(owner)] = int(owner.nbytes)
+        elif isinstance(owner, (bytes, bytearray)):
+            owners[object_identity(owner)] = len(owner)
+        else:
+            return
+    if sum(owners.values()) > _ODE_RETRY_RESIDENT_LIMIT_BYTES:
+        return
+    for value in retained:
+        value.setflags(write=False)
+    state["candidate"] = _ODERetryCandidate(key, eta, histories, initial)
 
 
 _CMB_TEMPERATURE_SPECTRA = {"BB", "EE", "TE", "TT"}
@@ -191,6 +264,7 @@ def _compute_custom_cmb_spectrum_data_impl(
     diagnostic_source_audit: bool = False,
     performance_timer: PhaseTimer,
     source_probe: tuple[float, ...] | None = None,
+    _ode_retry_state: dict[str, Any] | None = None,
 ) -> CustomCMBSpectrumData | NativeSourceProbe:
     """Return transfer functions and spectra for a declared CMB graph."""
 
@@ -658,35 +732,6 @@ def _compute_custom_cmb_spectrum_data_impl(
             ]
 
     with performance_timer.phase("preparation"):
-        (
-            source_grids,
-            source_declared_background_histories,
-            source_coordinate_rate_histories,
-        ) = sample_eta_background_grids(
-            eta_los_grid,
-            background=background,
-            physical_params=physical_params,
-            contract_or_params=contract_or_params,
-        )
-    active_grids = dict(source_grids)
-    active_declared_background_histories = source_declared_background_histories
-    active_coordinate_rate_histories = source_coordinate_rate_histories
-    active_k_value = 0.0
-    shared_generated_mode_grids: (
-        tuple[
-            dict[str, numpy.ndarray],
-            dict[str, numpy.ndarray],
-            dict[str, numpy.ndarray],
-        ]
-        | None
-    ) = None
-    # Generated modes share physical meshes within independently validated
-    # wave cohorts. Requests without native acceptance retain a common
-    # request mesh. The mode-evolution owner retains each mesh's required
-    # super-horizon prefix and records its actual RK schedules.
-    shared_generated_mode_grids_enabled = bool(generated_scalar_hierarchy)
-
-    with performance_timer.phase("preparation"):
         # A contract carrying explicit numerical values without the engine's
         # final accuracy tier is a bounded diagnostic request.  Keep those
         # requests on their declared ladder: production-only phase floors
@@ -759,6 +804,145 @@ def _compute_custom_cmb_spectrum_data_impl(
                 sound_horizon=max(float(background.sound_horizon_mpc), 1.0),
             )
 
+    source_parameters: dict[str, float] = {}
+    for source in (
+        contract_or_params.get("param_map", {}) or {},
+        contract_or_params.get("model_parameters", {}) or {},
+    ):
+        if not isinstance(source, Mapping):
+            continue
+        for name, value in source.items():
+            if str(name) in source_parameters:
+                continue
+            try:
+                source_parameters[str(name)] = _coerce_numeric_scalar(
+                    value, name=str(name)
+                )
+            except ValueError:
+                continue
+    physical_runtime_scalars = _physical_runtime_scalars(physical_params)
+    with performance_timer.phase("preparation"):
+        sampled_sources = sample_eta_background_grids(
+            eta_los_grid,
+            background=background,
+            physical_params=physical_params,
+            contract_or_params=contract_or_params,
+        )
+        feature_parameters = dict(source_parameters)
+        for name, value in physical_runtime_scalars.items():
+            feature_parameters.setdefault(name, value)
+        shadowed = shadowed_time_parameters(
+            contract_or_params,
+            feature_parameters,
+            *sampled_sources,
+            (slot.variable for slot in runtime_spec.state_slots),
+        )
+        source_time_features = compile_declared_time_features(
+            execution_plan,
+            feature_parameters,
+            shadowed=shadowed,
+            include_equations=False,
+        )
+        source_feature_nodes = []
+        angular_feature_nodes = []
+        source_time_unresolved = set(source_time_features.unsupported)
+        if source_time_features.expressions:
+            feature_waves = (
+                numpy.asarray(source_probe, dtype=float)
+                if source_probe is not None
+                else (
+                    adaptive_transfer_k_values
+                    if adaptive_transfer_k_values is not None
+                    else k_values
+                )
+            )
+            if not source_time_features.depends_on_k:
+                feature_waves = feature_waves[:1]
+            for wave in feature_waves:
+                parameters = dict(feature_parameters)
+                parameters["k"] = float(wave)
+                nodes, unresolved = resolve_declared_time_features(
+                    source_time_features,
+                    float(eta_los_grid[0]),
+                    float(eta_los_grid[-1]),
+                    parameters,
+                    float(adaptive_controls.source_relative_tolerance) / 4,
+                )
+                source_time_unresolved.update(unresolved)
+                refined, unresolved = refine_declared_time_grid(
+                    source_time_features,
+                    eta_los_grid,
+                    parameters,
+                    float(adaptive_controls.source_relative_tolerance) / 4,
+                    nodes[1:-1],
+                )
+                source_feature_nodes.append(refined)
+                source_time_unresolved.update(unresolved)
+                if angular_eta_plan is not None:
+                    angular_nodes = nodes
+                    if (
+                        angular_eta_plan[0] != eta_los_grid[0]
+                        or angular_eta_plan[-1] != eta_los_grid[-1]
+                    ):
+                        angular_nodes, unresolved = (
+                            resolve_declared_time_features(
+                                source_time_features,
+                                float(angular_eta_plan[0]),
+                                float(angular_eta_plan[-1]),
+                                parameters,
+                                float(
+                                    adaptive_controls.source_relative_tolerance
+                                )
+                                / 4,
+                            )
+                        )
+                        source_time_unresolved.update(unresolved)
+                    refined, unresolved = refine_declared_time_grid(
+                        source_time_features,
+                        angular_eta_plan,
+                        parameters,
+                        float(adaptive_controls.source_relative_tolerance) / 4,
+                        angular_nodes[1:-1],
+                    )
+                    angular_feature_nodes.append(refined)
+                    source_time_unresolved.update(unresolved)
+        if source_feature_nodes:
+            source_feature_nodes = numpy.unique(
+                numpy.concatenate(source_feature_nodes)
+            )
+            augmented = numpy.union1d(eta_los_grid, source_feature_nodes)
+            if augmented.size != eta_los_grid.size:
+                eta_los_grid = augmented
+                sampled_sources = sample_eta_background_grids(
+                    eta_los_grid,
+                    background=background,
+                    physical_params=physical_params,
+                    contract_or_params=contract_or_params,
+                )
+            if angular_feature_nodes:
+                angular_eta_plan = numpy.union1d(
+                    angular_eta_plan, numpy.concatenate(angular_feature_nodes)
+                )
+    (
+        source_grids,
+        source_declared_background_histories,
+        source_coordinate_rate_histories,
+    ) = sampled_sources
+    active_grids = dict(source_grids)
+    active_declared_background_histories = source_declared_background_histories
+    active_coordinate_rate_histories = source_coordinate_rate_histories
+    active_k_value = 0.0
+    shared_generated_mode_grids: (
+        tuple[
+            dict[str, numpy.ndarray],
+            dict[str, numpy.ndarray],
+            dict[str, numpy.ndarray],
+        ]
+        | None
+    ) = None
+    # Share physical meshes only within independently validated wave cohorts.
+    shared_generated_mode_grids_enabled = bool(generated_scalar_hierarchy)
+
     phase_setting = declared_accuracy_controls.get("phase_aware_k_quadrature")
     phase_aware_k_enabled = (
         bool(phase_setting)
@@ -812,24 +996,6 @@ def _compute_custom_cmb_spectrum_data_impl(
 
     eta0 = background.eta0
     source_chi = float(background.chi_of_eta(background.eta_rec))
-    source_parameters: dict[str, float] = {}
-    for source in (
-        contract_or_params.get("param_map", {}) or {},
-        contract_or_params.get("model_parameters", {}) or {},
-    ):
-        if not isinstance(source, Mapping):
-            continue
-        for name, value in source.items():
-            if str(name) in source_parameters:
-                continue
-            try:
-                source_parameters[str(name)] = _coerce_numeric_scalar(
-                    value,
-                    name=str(name),
-                )
-            except ValueError:
-                continue
-    physical_runtime_scalars = _physical_runtime_scalars(physical_params)
 
     all_power_spectrum_observables = {}
     for name, entry in perturbation_data.observables.items():
@@ -1072,17 +1238,36 @@ def _compute_custom_cmb_spectrum_data_impl(
             }
         ),
         background_digest.hexdigest(),
+        _FORCED_COLLISION_MIDPOINT_VERSION,
+        _DECLARED_TIME_FEATURE_VERSION,
     )
 
     if scaled_arithmetic._NORMALIZED_BDF_VERSION is not None:
         source_history_cache_prefix += (
-            ("normalized_bdf", scaled_arithmetic._NORMALIZED_BDF_VERSION),
+            (
+                "normalized_bdf",
+                scaled_arithmetic._NORMALIZED_BDF_VERSION,
+                scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA,
+            ),
         )
 
     def _source_history_cache_key(mode_k_value: float) -> tuple[Any, ...]:
         """Return an exact cache key for one parameter/grid source history."""
 
-        return source_history_cache_prefix + (float(mode_k_value),)
+        wave = float(mode_k_value)
+        key = source_history_cache_prefix + (wave,)
+        initial_families = manifest_summary.get(
+            "initial_condition_family_names", ()
+        )
+        if numerics.evolution_eta_sample_count is not None and (
+            not generated_scalar_hierarchy
+            or "adiabatic_scalar" not in initial_families
+            or not numpy.isfinite(wave)
+            or abs(wave) <= 1.0e-12
+        ):
+            # Older source histories ignored this explicit native-grid count.
+            key += (("explicit_evolution_grid", 1),)
+        return key
 
     declared_projection_sectors = {
         str(getattr(entry, "sector", "") or "scalar")
@@ -1125,7 +1310,8 @@ def _compute_custom_cmb_spectrum_data_impl(
     }
     if scaled_arithmetic._NORMALIZED_BDF_VERSION is not None:
         native_structure["_engine_normalized_bdf_version"] = (
-            scaled_arithmetic._NORMALIZED_BDF_VERSION
+            scaled_arithmetic._NORMALIZED_BDF_VERSION,
+            scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA,
         )
     native_accuracy = dict(
         native_structure.get("_engine_accuracy_controls", {})
@@ -1133,37 +1319,54 @@ def _compute_custom_cmb_spectrum_data_impl(
     for name in ("adaptive_source", "adaptive_projection"):
         native_accuracy.pop(name, None)
     native_structure["_engine_accuracy_controls"] = native_accuracy
+    native_structure["_engine_collision_integrator_version"] = (
+        _FORCED_COLLISION_MIDPOINT_VERSION
+    )
+    native_structure["_engine_time_feature_version"] = (
+        _DECLARED_TIME_FEATURE_VERSION
+    )
+
     # Source coordinates do not identify an evolution. Retain physical
     # inputs, compiled equations, q weights and integration controls; the
     # exact native grids and all their background/rate arrays are added below.
-    native_history_identity = hashlib.sha256(
-        repr(
-            _freeze_for_cache(
-                (
-                    native_structure,
-                    source_parameters,
-                    {
-                        entry.name: getattr(physical_params, entry.name)
-                        for entry in fields(physical_params)
-                    },
-                    source_history_cache_prefix[1:4],
-                    source_graph_identity,
-                    source_history_cache_prefix[-1],
-                    {
-                        entry.name: getattr(numerics, entry.name)
-                        for entry in fields(numerics)
-                        if entry.name
-                        not in {
-                            "eta_sample_count",
-                            "source_grid_multiplier",
-                            "k_sample_count",
-                            "k_grid_refinement_factor",
-                        }
-                    },
-                )
+    def _native_identity_for_tolerances(tolerances=None):
+        """Bind every native input, including a proposed ODE control pair."""
+
+        numerical_identity = {
+            entry.name: getattr(numerics, entry.name)
+            for entry in fields(numerics)
+            if entry.name
+            not in {
+                "eta_sample_count",
+                "source_grid_multiplier",
+                "k_sample_count",
+                "k_grid_refinement_factor",
+            }
+        }
+        if tolerances is not None:
+            numerical_identity["ode_rtol"], numerical_identity["ode_atol"] = (
+                tolerances
             )
-        ).encode()
-    ).hexdigest()
+        return hashlib.sha256(
+            repr(
+                _freeze_for_cache(
+                    (
+                        native_structure,
+                        source_parameters,
+                        {
+                            entry.name: getattr(physical_params, entry.name)
+                            for entry in fields(physical_params)
+                        },
+                        source_history_cache_prefix[1:4],
+                        source_graph_identity,
+                        source_history_cache_prefix[-1],
+                        numerical_identity,
+                    )
+                )
+            ).encode()
+        ).hexdigest()
+
+    native_history_identity = _native_identity_for_tolerances()
     runtime_envelope = _enforce_runtime_envelope(
         contract_or_params,
         ell_count=int(ell_arr.size),
@@ -1176,6 +1379,10 @@ def _compute_custom_cmb_spectrum_data_impl(
         ),
         evolution_multiplier=(3 if adaptive_controls.evolution_enabled else 1),
     )
+    if source_time_unresolved:
+        runtime_envelope["unresolved_explicit_time_features"] = tuple(
+            sorted(source_time_unresolved)
+        )
     collision_kernel_metrics: dict[str, Any] = {
         "schema_version": 1,
         "exact_batch_calls": 0,
@@ -1962,6 +2169,7 @@ def _compute_custom_cmb_spectrum_data_impl(
                 source_declared_background_histories
             ),
             source_grids=source_grids,
+            source_history_cache_key=_source_history_cache_key,
             source_history_cache_prefix=source_history_cache_prefix,
             source_history_max_abs=source_history_max_abs,
             source_history_max_abs_by_k=source_history_max_abs_by_k,
@@ -2025,12 +2233,13 @@ def _compute_custom_cmb_spectrum_data_impl(
     streamed_source_probe_waves = set()
     streamed_primary_source_waves = set()
     runtime_envelope["native_history_cache_hits"] = 0
+    runtime_envelope["ode_tolerance_reference_reuse_count"] = 0
     runtime_envelope["native_history_identity"] = native_history_identity
 
-    def _native_history_key(wave, override):
+    def _native_history_key(wave, override, *, ode_tolerances=None):
         """Identify every numerical input to one retained physical history."""
 
-        token = (float(wave), override)
+        token = (float(wave), override, ode_tolerances)
         if token not in native_key_cache:
             grids = mode_evolution_runtime.mode_grids_for_k(
                 float(wave), evolution_sample_count_override=override
@@ -2045,7 +2254,11 @@ def _compute_custom_cmb_spectrum_data_impl(
                     digest.update(values.tobytes())
             native_key_cache[token] = (
                 "native_evolution",
-                native_history_identity,
+                (
+                    native_history_identity
+                    if ode_tolerances is None
+                    else _native_identity_for_tolerances(ode_tolerances)
+                ),
                 float(wave),
                 override,
                 digest.hexdigest(),
@@ -2083,23 +2296,44 @@ def _compute_custom_cmb_spectrum_data_impl(
         affine,
         vectorized,
         normalized,
+        feature_boundaries,
     ):
         """Bind continuous solver state to its exact inputs and algorithm."""
 
         numerical_identity = {
-            "initial": numpy.asarray(initial),
             "eta": numpy.asarray(eta),
-            "scales": numpy.asarray(scales),
             "rtol": float(rtol),
             "atol": float(atol),
             "affine": bool(affine),
             "vectorized": bool(vectorized),
+            "feature_boundaries": numpy.asarray(
+                () if feature_boundaries is None else feature_boundaries,
+                dtype=float,
+            ),
         }
+        if isinstance(initial, scaled_arithmetic.ScaledArray):
+            numerical_identity["initial_mantissas"] = numpy.asarray(
+                initial.mantissa
+            )
+            numerical_identity["initial_exponents"] = (
+                scaled_arithmetic.encode_scale_exponents(initial.exponent)
+            )
+        else:
+            numerical_identity["initial"] = numpy.asarray(initial)
         if normalized:
+            numerical_identity["scale_mantissas"] = numpy.asarray(
+                scales.mantissa
+            )
+            numerical_identity["scale_exponents"] = (
+                scaled_arithmetic.encode_scale_exponents(scales.exponent)
+            )
             numerical_identity["normalized_rhs"] = (
                 scaled_arithmetic._NORMALIZED_BDF_VERSION
-                or "scaled-arithmetic-v1"
+                or "scaled-arithmetic-v1",
+                scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA,
             )
+        else:
+            numerical_identity["scales"] = numpy.asarray(scales)
         key = (
             "continuous_bdf",
             _native_history_key(float(wave), override),
@@ -2119,7 +2353,11 @@ def _compute_custom_cmb_spectrum_data_impl(
         sink = None
         if retain:
             override = kwargs.get("evolution_sample_count_override")
-            if kwargs.get("history_sink") is None:
+            tolerance_override = kwargs.get("ode_tolerances_override")
+            if (
+                kwargs.get("history_sink") is None
+                and tolerance_override is None
+            ):
                 retained = cache.get_cmb_evolution_history(
                     _native_history_key(wave, override)
                 )
@@ -2136,13 +2374,17 @@ def _compute_custom_cmb_spectrum_data_impl(
                             "collect_diagnostics", True
                         ),
                     )
-            kwargs["scalar_checkpoint_factory"] = lambda initial: (
-                make_scalar_checkpoint(wave, override, initial)
-            )
+            if tolerance_override is None:
+                kwargs["scalar_checkpoint_factory"] = lambda initial: (
+                    make_scalar_checkpoint(wave, override, initial)
+                )
             kwargs["bdf_checkpoint_factory"] = lambda *args: (
                 make_bdf_checkpoint(wave, override, *args)
             )
-            if kwargs.get("history_sink") is None:
+            if (
+                kwargs.get("history_sink") is None
+                and tolerance_override is None
+            ):
                 sink = {}
                 kwargs["history_sink"] = sink
         result = original_scalar_evolution(wave, **kwargs)
@@ -2240,6 +2482,23 @@ def _compute_custom_cmb_spectrum_data_impl(
         for index, wave in enumerate(waves):
             key = _native_history_key(wave, evolution_sample_count_override)
             retained = cache.get_cmb_evolution_history(key)
+            candidate = (
+                None
+                if _ode_retry_state is None or override is not None
+                else _ode_retry_state.get("candidate")
+            )
+            if candidate is not None and candidate.key == key:
+                _ode_retry_state["candidate"] = None
+                if retained is None and (
+                    mode_evolution_runtime.revalidate_retry_initial_state(
+                        float(wave), candidate.initial_state
+                    )
+                ):
+                    retained = (candidate.eta, candidate.histories)
+                    _ode_retry_state["reused"] += 1
+                    runtime_envelope[
+                        "ode_tolerance_reference_reuse_count"
+                    ] += 1
             if retained is None:
                 missing.append(index)
                 continue
@@ -2627,10 +2886,26 @@ def _compute_custom_cmb_spectrum_data_impl(
     evolution_intermediate_to_reference_anchor_errors: dict[str, float] = {
         name: 0.0 for name in history_feature_eta
     }
+    evolution_grid_anchor_absolute_errors = {
+        name: 0.0 for name in history_feature_eta
+    }
+    evolution_validation_converged = True
     evolution_mode_count = 0
     evolution_fine_sample_count = 0
     evolution_intermediate_sample_count = 0
     evolution_coarse_sample_count = 0
+    ode_tolerance_mode_count = 0
+    ode_tolerance_relative_error = 0.0
+    ode_tolerance_absolute_error = 0.0
+    ode_tolerance_unavailable = False
+    ode_tolerance_checks_by_k = {}
+    ode_tolerance_required = bool(
+        adaptive_controls.evolution_enabled
+        and (
+            not split_collision_runtimes
+            or runtime_envelope["continuous_collision_solver"]
+        )
+    )
     validation_mode_count = min(
         int(k_values.size),
         max(1, int(adaptive_controls.evolution_validation_mode_count)),
@@ -2841,6 +3116,8 @@ def _compute_custom_cmb_spectrum_data_impl(
         "evolution": {},
         "source": {},
     }
+    if ode_tolerance_required:
+        source_error_profiles["ode_tolerance"] = {}
     observable_budget_enabled = bool(
         declared_accuracy_controls.get("observable_error_budget", {}).get(
             "enabled", False
@@ -2903,6 +3180,11 @@ def _compute_custom_cmb_spectrum_data_impl(
         nonlocal evolution_fine_sample_count
         nonlocal evolution_intermediate_sample_count
         nonlocal evolution_coarse_sample_count
+        nonlocal ode_tolerance_mode_count
+        nonlocal ode_tolerance_relative_error
+        nonlocal ode_tolerance_absolute_error
+        nonlocal ode_tolerance_unavailable
+        nonlocal evolution_validation_converged
         nonlocal retained_validation_histories
         nonlocal retained_reference_histories
 
@@ -3340,6 +3622,7 @@ def _compute_custom_cmb_spectrum_data_impl(
                     ("state", state_estimate),
                     ("source", source_estimate),
                 ):
+                    evolution_validation_converged &= estimate.converged
                     evolution_local_relative_error = max(
                         evolution_local_relative_error,
                         estimate.local_relative_error,
@@ -3375,6 +3658,203 @@ def _compute_custom_cmb_spectrum_data_impl(
                                 "worst_eta": estimate.worst_eta,
                             },
                         )
+                ode_state_estimate = ode_source_estimate = None
+                if ode_tolerance_required:
+                    refined_tolerances = tighter_continuous_tolerances(
+                        numerics.ode_rtol, numerics.ode_atol
+                    )
+                    if refined_tolerances is None:
+                        ode_tolerance_unavailable = True
+                        evolution_validation_converged = False
+                        for name, values in base_history_sink[
+                            "source_arrays"
+                        ].items():
+                            source_error_profiles["ode_tolerance"].setdefault(
+                                name, numpy.zeros_like(values)
+                            )
+                        ode_tolerance_checks_by_k[f"{k_value:.12g}"] = {
+                            "status": "unavailable",
+                            "reason": "floating_point_tolerance_limit",
+                        }
+                        if adaptive_controls.fail_on_nonconvergence:
+                            raise AdaptiveNonConvergenceError(
+                                "Continuous tolerances cannot be refined "
+                                "independently at floating-point precision",
+                                label="continuous integration tolerance",
+                                evidence={
+                                    "mode_k": k_value,
+                                    "reason": "floating_point_tolerance_limit",
+                                },
+                            )
+                    else:
+                        tighter_sink: dict[str, Any] = {}
+                        retry_eligible = bool(
+                            _ode_retry_state is not None
+                            and not diagnostic_request
+                            and mode_evolution_runtime.scalar_bdf_primary_only
+                        )
+                        _evolve_declared_mode(
+                            k_value,
+                            ode_tolerances_override=refined_tolerances,
+                            capture_initial_state=retry_eligible,
+                            history_sink=tighter_sink,
+                            collect_diagnostics=False,
+                            count_as_primary_evolution=False,
+                        )
+                        (
+                            ode_state_estimate,
+                            ode_source_estimate,
+                        ) = _estimate_evolution_pair(
+                            base_history_sink, tighter_sink
+                        )
+                        update_source_error_envelope(
+                            source_error_profiles["ode_tolerance"],
+                            base_history_sink["source_arrays"],
+                            tighter_sink["source_arrays"],
+                            absolute_envelope=absolute_source_errors[
+                                "ode_tolerance"
+                            ],
+                        )
+                        ode_tolerance_mode_count += 1
+                        ode_tolerance_relative_error = max(
+                            ode_tolerance_relative_error,
+                            ode_state_estimate.relative_error,
+                            ode_source_estimate.relative_error,
+                        )
+                        ode_tolerance_absolute_error = max(
+                            ode_tolerance_absolute_error,
+                            ode_state_estimate.absolute_error,
+                            ode_source_estimate.absolute_error,
+                        )
+                        ode_tolerance_checks_by_k[f"{k_value:.12g}"] = {
+                            "status": (
+                                "converged"
+                                if ode_state_estimate.converged
+                                and ode_source_estimate.converged
+                                else "unresolved"
+                            ),
+                            "base_rtol": float(numerics.ode_rtol),
+                            "base_atol": float(numerics.ode_atol),
+                            "reference_rtol": refined_tolerances[0],
+                            "reference_atol": refined_tolerances[1],
+                            "state_relative_error": (
+                                ode_state_estimate.relative_error
+                            ),
+                            "source_relative_error": (
+                                ode_source_estimate.relative_error
+                            ),
+                            "state_absolute_error": (
+                                ode_state_estimate.absolute_error
+                            ),
+                            "source_absolute_error": (
+                                ode_source_estimate.absolute_error
+                            ),
+                        }
+                        if retry_eligible:
+                            retry_key = _native_history_key(
+                                k_value,
+                                None,
+                                ode_tolerances=refined_tolerances,
+                            )
+                            _hold_ode_retry_candidate(
+                                _ode_retry_state, retry_key, tighter_sink
+                            )
+                        for history_kind, grid_estimate, ode_estimate in (
+                            ("state", state_estimate, ode_state_estimate),
+                            ("source", source_estimate, ode_source_estimate),
+                        ):
+                            combined_relative = (
+                                grid_estimate.relative_error
+                                + ode_estimate.relative_error
+                            )
+                            combined_absolute = (
+                                grid_estimate.absolute_error
+                                + ode_estimate.absolute_error
+                            )
+                            combined_failed = (
+                                combined_relative
+                                > evolution_relative_tolerance
+                                and combined_absolute
+                                > evolution_absolute_tolerance
+                            )
+                            evolution_validation_converged &= (
+                                ode_estimate.converged and not combined_failed
+                            )
+                            if not ode_estimate.converged or combined_failed:
+                                ode_tolerance_checks_by_k[f"{k_value:.12g}"][
+                                    "status"
+                                ] = "unresolved"
+                            if adaptive_controls.fail_on_nonconvergence and (
+                                not ode_estimate.converged or combined_failed
+                            ):
+                                label = (
+                                    "continuous integration tolerance"
+                                    if not ode_estimate.converged
+                                    or ode_estimate.relative_error
+                                    >= grid_estimate.relative_error
+                                    else "scalar evolution history"
+                                )
+                                worst = (
+                                    ode_estimate
+                                    if label
+                                    == "continuous integration tolerance"
+                                    else grid_estimate
+                                )
+                                if (
+                                    retry_eligible
+                                    and label
+                                    == "continuous integration tolerance"
+                                ):
+                                    _hold_ode_retry_candidate(
+                                        _ode_retry_state,
+                                        retry_key,
+                                        tighter_sink,
+                                        replace=True,
+                                    )
+                                raise AdaptiveNonConvergenceError(
+                                    "Selected native evolution has unresolved "
+                                    "continuous integration error",
+                                    label=label,
+                                    failed_products=(worst.worst_history,),
+                                    evidence={
+                                        "mode_k": k_value,
+                                        "history_kind": history_kind,
+                                        "relative_error": combined_relative,
+                                        "absolute_error": combined_absolute,
+                                        "absolute_error_scope": (
+                                            "sum_of_history_maxima"
+                                        ),
+                                        "relative_tolerance": (
+                                            evolution_relative_tolerance
+                                        ),
+                                        "absolute_tolerance": (
+                                            evolution_absolute_tolerance
+                                        ),
+                                        "grid_relative_error": (
+                                            grid_estimate.relative_error
+                                        ),
+                                        "ode_relative_error": (
+                                            ode_estimate.relative_error
+                                        ),
+                                        "worst_history": (worst.worst_history),
+                                        "worst_history_absolute_error": (
+                                            worst.worst_absolute_error
+                                        ),
+                                        "worst_history_normalization_scale": (
+                                            worst.worst_normalization_scale
+                                        ),
+                                        "relative_normalization": (
+                                            "history_amplitude"
+                                        ),
+                                        "worst_eta": worst.worst_eta,
+                                        "reference_rtol": refined_tolerances[
+                                            0
+                                        ],
+                                        "reference_atol": refined_tolerances[
+                                            1
+                                        ],
+                                    },
+                                )
                 for anchor_name in evolution_anchor_errors:
                     evolution_coarse_to_intermediate_anchor_errors[
                         anchor_name
@@ -3407,22 +3887,67 @@ def _compute_custom_cmb_spectrum_data_impl(
                         ),
                     )
                 for anchor_name in evolution_anchor_errors:
+                    evolution_grid_anchor_absolute_errors[anchor_name] = max(
+                        evolution_grid_anchor_absolute_errors[anchor_name],
+                        float(
+                            state_estimate.anchor_absolute_errors[anchor_name]
+                        ),
+                        float(
+                            source_estimate.anchor_absolute_errors[anchor_name]
+                        ),
+                    )
                     evolution_anchor_errors[anchor_name] = max(
                         evolution_anchor_errors[anchor_name],
                         float(
                             state_estimate.anchor_relative_errors[anchor_name]
+                        )
+                        + (
+                            float(
+                                ode_state_estimate.anchor_relative_errors[
+                                    anchor_name
+                                ]
+                            )
+                            if ode_state_estimate
+                            else 0
                         ),
                         float(
                             source_estimate.anchor_relative_errors[anchor_name]
+                        )
+                        + (
+                            float(
+                                ode_source_estimate.anchor_relative_errors[
+                                    anchor_name
+                                ]
+                            )
+                            if ode_source_estimate
+                            else 0
                         ),
                     )
                     evolution_anchor_absolute_errors[anchor_name] = max(
                         evolution_anchor_absolute_errors[anchor_name],
                         float(
                             state_estimate.anchor_absolute_errors[anchor_name]
+                        )
+                        + (
+                            float(
+                                ode_state_estimate.anchor_absolute_errors[
+                                    anchor_name
+                                ]
+                            )
+                            if ode_state_estimate
+                            else 0
                         ),
                         float(
                             source_estimate.anchor_absolute_errors[anchor_name]
+                        )
+                        + (
+                            float(
+                                ode_source_estimate.anchor_absolute_errors[
+                                    anchor_name
+                                ]
+                            )
+                            if ode_source_estimate
+                            else 0
                         ),
                     )
                 evolution_coarse_to_intermediate_error = max(
@@ -3447,13 +3972,33 @@ def _compute_custom_cmb_spectrum_data_impl(
                 )
                 evolution_error = max(
                     evolution_error,
-                    state_estimate.relative_error,
-                    source_estimate.relative_error,
+                    state_estimate.relative_error
+                    + (
+                        ode_state_estimate.relative_error
+                        if ode_state_estimate
+                        else 0
+                    ),
+                    source_estimate.relative_error
+                    + (
+                        ode_source_estimate.relative_error
+                        if ode_source_estimate
+                        else 0
+                    ),
                 )
                 evolution_absolute_error = max(
                     evolution_absolute_error,
-                    state_estimate.absolute_error,
-                    source_estimate.absolute_error,
+                    state_estimate.absolute_error
+                    + (
+                        ode_state_estimate.absolute_error
+                        if ode_state_estimate
+                        else 0
+                    ),
+                    source_estimate.absolute_error
+                    + (
+                        ode_source_estimate.absolute_error
+                        if ode_source_estimate
+                        else 0
+                    ),
                 )
                 evolution_mode_count += 1
                 evolution_fine_sample_count = max(
@@ -5483,6 +6028,45 @@ def _compute_custom_cmb_spectrum_data_impl(
             )
 
     if adaptive_controls.evolution_enabled:
+        if ode_tolerance_required and (
+            ode_tolerance_mode_count != evolution_mode_count
+            or ode_tolerance_mode_count == 0
+        ):
+            evolution_validation_converged = False
+        evolution_bound_converged = bool(
+            evolution_validation_converged
+            and (
+                evolution_absolute_error
+                <= adaptive_controls.evolution_absolute_tolerance
+                or evolution_error
+                <= adaptive_controls.evolution_relative_tolerance
+            )
+        )
+        ode_tolerance_record = {
+            "required": ode_tolerance_required,
+            "status": (
+                "not_applicable"
+                if not ode_tolerance_required
+                else (
+                    "unavailable"
+                    if ode_tolerance_unavailable
+                    else (
+                        "converged"
+                        if ode_tolerance_mode_count == evolution_mode_count
+                        and ode_tolerance_mode_count > 0
+                        and all(
+                            row["status"] == "converged"
+                            for row in ode_tolerance_checks_by_k.values()
+                        )
+                        else "unresolved"
+                    )
+                )
+            ),
+            "mode_count": ode_tolerance_mode_count,
+            "relative_error": ode_tolerance_relative_error,
+            "absolute_error": ode_tolerance_absolute_error,
+            "checks_by_k": ode_tolerance_checks_by_k,
+        }
         runtime_envelope["adaptive_evolution_relative_error"] = float(
             evolution_error
         )
@@ -5531,9 +6115,10 @@ def _compute_custom_cmb_spectrum_data_impl(
                     evolution_intermediate_to_reference_anchor_errors
                 ),
                 "anchor_absolute_errors": dict(
-                    evolution_anchor_absolute_errors
+                    evolution_grid_anchor_absolute_errors
                 ),
             },
+            "ode_tolerance": ode_tolerance_record,
             "relative_tolerance": float(
                 adaptive_controls.evolution_relative_tolerance
             ),
@@ -5545,6 +6130,7 @@ def _compute_custom_cmb_spectrum_data_impl(
             "tier_order": ("coarse", "intermediate", "reference"),
             "relative_error": float(evolution_error),
             "absolute_error": float(evolution_absolute_error),
+            "converged": evolution_bound_converged,
             "anchor_relative_errors": dict(evolution_anchor_errors),
             "anchor_absolute_errors": dict(evolution_anchor_absolute_errors),
             "mode_count": int(evolution_mode_count),
@@ -5555,6 +6141,7 @@ def _compute_custom_cmb_spectrum_data_impl(
             ),
             "coarse_sample_count": int(evolution_coarse_sample_count),
             "refinement_evidence": evolution_refinement_evidence,
+            "ode_tolerance": ode_tolerance_record,
             "relative_tolerance": float(
                 adaptive_controls.evolution_relative_tolerance
             ),
@@ -5569,12 +6156,7 @@ def _compute_custom_cmb_spectrum_data_impl(
         evolution_estimate = ConvergenceEstimate(
             absolute_error=float(evolution_absolute_error),
             relative_error=float(evolution_error),
-            converged=bool(
-                evolution_absolute_error
-                <= adaptive_controls.evolution_absolute_tolerance
-                or evolution_error
-                <= adaptive_controls.evolution_relative_tolerance
-            ),
+            converged=evolution_bound_converged,
         )
         require_convergence(
             evolution_estimate,
@@ -5676,7 +6258,17 @@ def _compute_custom_cmb_spectrum_data_impl(
             "status": (
                 "measured"
                 if adaptive_controls.evolution_enabled
-                else "not_applicable"
+                and not ode_tolerance_unavailable
+                else (
+                    "unresolved"
+                    if adaptive_controls.evolution_enabled
+                    else "not_applicable"
+                )
+            ),
+            "converged": (
+                evolution_bound_converged
+                if adaptive_controls.evolution_enabled
+                else None
             ),
             "mode_count": int(evolution_mode_count),
             "mode_indices": tuple(sorted(validation_mode_indices)),
@@ -7039,6 +7631,19 @@ def _require_observable_budget(result, production_controls, refined=None):
     if axis_bounds is None:
         return None
     calculations = (result,) if refined is None else (result, refined)
+    for calculation in calculations:
+        ode_record = calculation.runtime_envelope.get(
+            "scalar_evolution_convergence", {}
+        ).get("ode_tolerance", {})
+        if ode_record.get("required") and ode_record.get("status") in {
+            "unavailable",
+            "unresolved",
+        }:
+            raise AdaptiveNonConvergenceError(
+                "Continuous integration tolerance has no converged bound",
+                label="continuous integration tolerance",
+                evidence={"ode_tolerance": ode_record},
+            )
     combined_bounds = axis_bounds
     if refined is not None:
         finer_bounds = refined.runtime_envelope["observable_axis_error_bounds"]
@@ -7399,6 +8004,7 @@ def _compute_custom_cmb_spectrum_data(
         workload=workload,
         spectra=requested or (),
     )
+    ode_retry_state = None
     try:
         raw_stage_diagnostic = contract_or_params.get("_stage_diagnostic")
         stage_diagnostic_requested = bool(
@@ -7410,6 +8016,11 @@ def _compute_custom_cmb_spectrum_data(
             workload.startswith("fixed_parameter_diagnostic")
             or stage_diagnostic_requested
         )
+        if (
+            not diagnostic_request
+            and "_engine_numerical_plan" in contract_or_params
+        ):
+            ode_retry_state = {"candidate": None, "reused": 0}
         production_controls = resolve_production_scalar_convergence(
             contract_or_params
         )
@@ -7471,6 +8082,7 @@ def _compute_custom_cmb_spectrum_data(
                         "fixed_parameter_diagnostic"
                     ),
                     performance_timer=timer,
+                    _ode_retry_state=ode_retry_state,
                 )
                 if (
                     production_enforced
@@ -7509,6 +8121,11 @@ def _compute_custom_cmb_spectrum_data(
                 if promotion is None:
                     raise
                 updated_contract, attempt = promotion
+                if (
+                    ode_retry_state is not None
+                    and attempt["axis"] != "ode_tolerance"
+                ):
+                    ode_retry_state["candidate"] = None
                 metric = attempt.get(
                     "refinement_metric",
                     {
@@ -7582,6 +8199,10 @@ def _compute_custom_cmb_spectrum_data(
             envelope["automatic_evolution_refinement"] = [
                 row for row in evolution_attempts if row["axis"] == "evolution"
             ]
+            if ode_retry_state is not None:
+                envelope["ode_tolerance_reference_reuse_count"] = int(
+                    ode_retry_state["reused"]
+                )
             result = CustomCMBSpectrumData(
                 ell_grid=result.ell_grid,
                 k_grid=result.k_grid,
@@ -7711,6 +8332,9 @@ def _compute_custom_cmb_spectrum_data(
         if typed_error is exc:
             raise
         raise typed_error from exc
+    finally:
+        if ode_retry_state is not None:
+            ode_retry_state["candidate"] = None
 
     retained_work = cache.cmb_source_history_scope_stats()
     if retained_work:

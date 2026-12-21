@@ -11,6 +11,7 @@ import math
 import os
 import sys
 from collections import ChainMap, OrderedDict
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from functools import lru_cache
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from typing import Any, Callable, Mapping
 
 import numpy
 from scipy.interpolate import CubicHermiteSpline
+from scipy.linalg import expm
 
 from ....model_adapter import (
     FrozenMapping,
@@ -35,7 +37,7 @@ from ....perturbation_contract import (
 )
 from ....phase_space import phase_space_temperature, sample_distribution
 from ..errors import ConstraintViolationError, NonFiniteEvolutionError
-from . import cache
+from . import cache, history_store
 from .background import (
     _LEGACY_DECLARED_EVOLUTION_COORDINATES,
     _coerce_numeric_scalar,
@@ -48,6 +50,8 @@ from .history_store import (
     _enable_native_history_mirror,
     _write_native_history_rows,
     allocate_native_history,
+    transfer_native_history_row,
+    with_native_history_storage,
 )
 from .scaled_arithmetic import (
     NormalizedHistories,
@@ -63,6 +67,8 @@ _NEUTRINO_TEMPERATURE_EV_PER_K = (4.0 / 11.0) ** (
 ) * 8.617_333_262_145e-5
 _NEUTRINO_DENSITY_EV_H2 = 93.14
 _HISTORY_INTERPOLATION_CELL_BUDGET = 2_000_000
+_FORCED_COLLISION_MIDPOINT_VERSION = "forced-collision-midpoint-v1"
+_COLLISION_INDEX_CACHE_ENTRY_BYTES = 16 * 1024
 _COMPILED_CONTEXT_GLOBALS = {
     "__builtins__": {},
     **_ALLOWED_CONSTANTS,
@@ -502,6 +508,7 @@ def _sample_history_splines(
     core: slice = slice(None),
     first_endpoint: bool = True,
     last_endpoint: bool = True,
+    output: numpy.ndarray | None = None,
 ) -> numpy.ndarray:
     """Evaluate the same shape-preserving spline on a native-grid window."""
 
@@ -567,16 +574,20 @@ def _sample_history_splines(
                 edge,
             )
             derivatives[endpoint] = edge
-    return (
-        CubicHermiteSpline(
-            grid[core],
-            scaled[core],
-            derivatives[core],
-            axis=0,
-            extrapolate=False,
-        )(target)
-        * amplitudes
+    spline = CubicHermiteSpline(
+        grid[core],
+        scaled[core],
+        derivatives[core],
+        axis=0,
+        extrapolate=False,
     )
+    if output is None:
+        return spline(target) * amplitudes
+    width = max(1, _HISTORY_INTERPOLATION_CELL_BUDGET // len(amplitudes))
+    for start in range(0, target.size, width):
+        stop = min(start + width, target.size)
+        output[start:stop] = spline(target[start:stop]) * amplitudes
+    return output
 
 
 def _select_native_history_rows(
@@ -599,6 +610,8 @@ def _interpolate_native_history_rows(
     names: tuple[str, ...],
     rows: numpy.ndarray,
     columns: tuple[int, ...],
+    *,
+    output: numpy.ndarray | None = None,
 ) -> dict[str, numpy.ndarray]:
     """Stream interleaved native states with one-node spline overlaps."""
 
@@ -632,24 +645,32 @@ def _interpolate_native_history_rows(
     locations = numpy.clip(
         numpy.searchsorted(grid, target, side="right") - 1, 0, grid.size - 2
     )
-    result = numpy.empty((target.size, len(names)), dtype=float, order="F")
+    result = (
+        numpy.empty((target.size, len(names)), dtype=float, order="F")
+        if output is None
+        else output.T
+    )
+    target_block = max(1, _HISTORY_INTERPOLATION_CELL_BUDGET // len(names))
     for start in range(0, grid.size - 1, step):
         stop = min(start + step, grid.size - 1)
         selected = numpy.flatnonzero((locations >= start) & (locations < stop))
         left = max(0, start - 1)
         right = min(grid.size, stop + 2)
-        result[selected] = _sample_history_splines(
-            grid[left:right],
-            _select_native_history_rows(rows, left, right, selection),
-            target[selected],
-            amplitudes,
-            core=slice(start - left, stop - left + 1),
-            first_endpoint=left == 0,
-            last_endpoint=right == grid.size,
-        )
+        for offset in range(0, max(1, selected.size), target_block):
+            target_indices = selected[offset : offset + target_block]
+            result[target_indices] = _sample_history_splines(
+                grid[left:right],
+                _select_native_history_rows(rows, left, right, selection),
+                target[target_indices],
+                amplitudes,
+                core=slice(start - left, stop - left + 1),
+                first_endpoint=left == 0,
+                last_endpoint=right == grid.size,
+            )
     return {name: result[:, index] for index, name in enumerate(names)}
 
 
+@with_native_history_storage
 def _interpolate_declared_histories(
     eta: numpy.ndarray,
     histories: Mapping[str, numpy.ndarray],
@@ -657,6 +678,7 @@ def _interpolate_declared_histories(
     *,
     native_rows: numpy.ndarray | None = None,
     native_columns: tuple[int, ...] | None = None,
+    _output: numpy.ndarray | None = None,
 ) -> Mapping[str, Any]:
     """Sample a C1, shape-preserving interpolant of actual native states.
 
@@ -666,14 +688,25 @@ def _interpolate_declared_histories(
     """
 
     if isinstance(histories, NormalizedHistories):
+        storage = allocate_native_history(
+            (1, len(histories), numpy.asarray(target_eta).size)
+        )
         normalized = _interpolate_declared_histories(
             eta,
             histories.normalized,
             target_eta,
             native_rows=native_rows,
             native_columns=native_columns,
+            _output=storage[0],
         )
-        return NormalizedHistories(normalized, histories.scales)
+        result = NormalizedHistories(normalized, histories.scales)
+        if (
+            isinstance(storage, numpy.memmap)
+            and transfer_native_history_row(storage, allow_durable=True)
+            is None
+        ):
+            raise ValueError("Unable to transfer source history ownership")
+        return result
     grid = numpy.asarray(eta, dtype=float)
     target = numpy.asarray(target_eta, dtype=float)
     names = tuple(histories)
@@ -692,6 +725,30 @@ def _interpolate_declared_histories(
         raise ValueError(
             "History interpolation requires ordered supported coordinates"
         )
+    if (
+        _output is None
+        and len(names) * target.size
+        > history_store.NATIVE_HISTORY_MEMORY_CELLS
+    ):
+        storage = allocate_native_history((1, len(names), target.size))
+        result = _interpolate_declared_histories(
+            grid,
+            histories,
+            target,
+            native_rows=native_rows,
+            native_columns=native_columns,
+            _output=storage[0],
+        )
+        if transfer_native_history_row(storage, allow_durable=True) is None:
+            raise ValueError("Unable to transfer source history ownership")
+        return result
+    if _output is not None and (
+        not isinstance(_output, numpy.ndarray)
+        or _output.shape != (len(names), target.size)
+        or _output.dtype != numpy.dtype(float)
+        or not _output.flags.writeable
+    ):
+        raise ValueError("History interpolation output shape is invalid")
     if native_rows is not None or native_columns is not None:
         if native_rows is None or native_columns is None:
             raise ValueError("Native history rows require matching columns")
@@ -726,10 +783,36 @@ def _interpolate_declared_histories(
             and len(names) * 4 <= _HISTORY_INTERPOLATION_CELL_BUDGET
         ):
             return _interpolate_native_history_rows(
-                grid, target, names, rows, columns
+                grid, target, names, rows, columns, output=_output
             )
+    if _output is not None and grid.size > max(
+        4, _HISTORY_INTERPOLATION_CELL_BUDGET
+    ):
+        result = {}
+        for index, name in enumerate(names):
+            values = numpy.asarray(histories[name], dtype=float)
+            if values.shape != grid.shape:
+                raise ValueError(
+                    "Native histories must be finite matching vectors"
+                )
+            result.update(
+                _interpolate_native_history_rows(
+                    grid,
+                    target,
+                    (name,),
+                    values[:, numpy.newaxis],
+                    (0,),
+                    output=_output[index : index + 1],
+                )
+            )
+        return result
     # General input mappings retain the bounded state-column path.
     block_size = max(1, _HISTORY_INTERPOLATION_CELL_BUDGET // grid.size)
+    if _output is not None and target.size:
+        block_size = max(
+            1,
+            min(block_size, _HISTORY_INTERPOLATION_CELL_BUDGET // target.size),
+        )
     result = {}
     for start in range(0, len(names), block_size):
         selected_names = names[start : start + block_size]
@@ -749,7 +832,15 @@ def _interpolate_declared_histories(
         amplitudes = numpy.max(numpy.abs(samples), axis=0)
         amplitudes = numpy.where(amplitudes > 0, amplitudes, 1.0)
         interpolated = _sample_history_splines(
-            grid, samples, target, amplitudes
+            grid,
+            samples,
+            target,
+            amplitudes,
+            output=(
+                None
+                if _output is None
+                else _output[start : start + len(selected_names)].T
+            ),
         )
         result.update(
             {
@@ -757,6 +848,81 @@ def _interpolate_declared_histories(
                 for index, name in enumerate(selected_names)
             }
         )
+    return result
+
+
+@with_native_history_storage
+def _select_normalized_histories(
+    histories: NormalizedHistories, indices: numpy.ndarray
+) -> NormalizedHistories:
+    """Select source-grid nodes without retaining an in-memory state matrix."""
+
+    indices = numpy.asarray(indices, dtype=int)
+    if indices.ndim != 1:
+        raise ValueError("Source history indices must be one-dimensional")
+    names = tuple(histories.normalized)
+    storage = allocate_native_history((1, len(names), indices.size))
+    width = max(1, _HISTORY_INTERPOLATION_CELL_BUDGET)
+    for row, name in enumerate(names):
+        for start in range(0, indices.size, width):
+            stop = min(start + width, indices.size)
+            storage[0, row, start:stop] = histories.normalized[name][
+                indices[start:stop]
+            ]
+    result = NormalizedHistories(
+        {name: storage[0, row] for row, name in enumerate(names)},
+        histories.scales,
+    )
+    if (
+        isinstance(storage, numpy.memmap)
+        and transfer_native_history_row(storage, allow_durable=True) is None
+    ):
+        raise ValueError("Unable to transfer source history ownership")
+    return result
+
+
+@with_native_history_storage
+def _copy_declared_source_histories(
+    histories: Mapping[str, Any], indices: numpy.ndarray | None = None
+) -> dict[str, numpy.ndarray]:
+    """Keep independent raw source rows without large in-memory copies."""
+
+    arrays = {
+        name: numpy.asarray(values, dtype=float)
+        for name, values in histories.items()
+    }
+    if not arrays:
+        return {}
+    selection = None if indices is None else numpy.asarray(indices, dtype=int)
+    first = next(iter(arrays.values()))
+    same_vectors = first.ndim == 1 and all(
+        values.ndim == 1 and values.shape == first.shape
+        for values in arrays.values()
+    )
+    target_size = first.size if selection is None else selection.size
+    if (
+        not same_vectors
+        or (selection is not None and selection.ndim != 1)
+        or len(arrays) * target_size
+        <= history_store.NATIVE_HISTORY_MEMORY_CELLS
+    ):
+        return {
+            name: values.copy() if selection is None else values[selection]
+            for name, values in arrays.items()
+        }
+    storage = allocate_native_history((1, len(arrays), target_size))
+    width = max(1, _HISTORY_INTERPOLATION_CELL_BUDGET)
+    for row, values in enumerate(arrays.values()):
+        for start in range(0, target_size, width):
+            stop = min(start + width, target_size)
+            storage[0, row, start:stop] = (
+                values[start:stop]
+                if selection is None
+                else values[selection[start:stop]]
+            )
+    result = {name: storage[0, row] for row, name in enumerate(arrays)}
+    if transfer_native_history_row(storage, allow_durable=True) is None:
+        raise ValueError("Unable to transfer source history ownership")
     return result
 
 
@@ -813,6 +979,187 @@ def _exponential_phi(argument: numpy.ndarray, order: int) -> numpy.ndarray:
     return result
 
 
+def _matrix_exponential_phi_one(
+    argument: numpy.ndarray,
+) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """Return the exponential and first phi function for a small block."""
+
+    matrix = numpy.asarray(argument, dtype=float)
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("Collision exponential requires a square matrix")
+    if not numpy.all(numpy.isfinite(matrix)):
+        raise ValueError("Collision exponential requires finite values")
+    size = matrix.shape[0]
+    if size == 0:
+        return matrix.copy(), matrix.copy()
+    if (
+        size == 4
+        and not numpy.any(matrix[:2, 2:])
+        and not numpy.any(matrix[2:, :2])
+    ):
+        left_exp, left_phi = _matrix_exponential_phi_one(matrix[:2, :2])
+        right_exp, right_phi = _matrix_exponential_phi_one(matrix[2:, 2:])
+        exponential = numpy.zeros_like(matrix)
+        phi = numpy.zeros_like(matrix)
+        exponential[:2, :2], exponential[2:, 2:] = left_exp, right_exp
+        phi[:2, :2], phi[2:, 2:] = left_phi, right_phi
+        return exponential, phi
+
+    def scalar_phi(value):
+        """Evaluate the removable scalar singularity without subtraction."""
+
+        return 1.0 if value == 0.0 else math.expm1(value) / value
+
+    if size == 1:
+        value = float(matrix[0, 0])
+        return numpy.asarray([[math.exp(value)]]), numpy.asarray(
+            [[scalar_phi(value)]]
+        )
+    if size == 2 and numpy.max(numpy.abs(matrix), initial=0.0) < 1e150:
+        left, upper = (float(value) for value in matrix[0])
+        lower, right = (float(value) for value in matrix[1])
+        discriminant = (left - right) ** 2 + 4.0 * upper * lower
+        if discriminant > 0:
+            gap = math.sqrt(discriminant)
+            trace = left + right
+            first = 0.5 * (trace + math.copysign(gap, trace))
+            second = (
+                (left * right - upper * lower) / first
+                if first
+                else 0.5 * (trace - gap)
+            )
+            separation = first - second
+            if abs(separation) > 1e-8 * max(
+                1.0, float(numpy.max(numpy.abs(matrix)))
+            ):
+                identity = numpy.eye(2)
+                projector = (matrix - second * identity) / separation
+                if numpy.max(numpy.abs(projector)) <= 1e4:
+                    first_exp, second_exp = math.exp(first), math.exp(second)
+                    first_phi, second_phi = (
+                        scalar_phi(first),
+                        scalar_phi(second),
+                    )
+                    return (
+                        second_exp * identity
+                        + (first_exp - second_exp) * projector,
+                        second_phi * identity
+                        + (first_phi - second_phi) * projector,
+                    )
+    augmented = numpy.zeros((2 * size, 2 * size), dtype=float)
+    augmented[:size, :size] = matrix
+    augmented[:size, size:] = numpy.eye(size)
+    result = expm(augmented)
+    if not numpy.all(numpy.isfinite(result)):
+        raise FloatingPointError("Collision matrix exponential is non-finite")
+    return result[:size, :size], result[:size, size:]
+
+
+@lru_cache(maxsize=128)
+def _collision_midpoint_indices_valid(state_size, target_bytes, damping_bytes):
+    """Validate immutable index values for one collision-state layout."""
+
+    targets = numpy.frombuffer(target_bytes, dtype=int)
+    damping = numpy.frombuffer(damping_bytes, dtype=int)
+    return not (
+        numpy.intersect1d(targets, damping).size
+        or numpy.unique(targets).size != targets.size
+        or numpy.unique(damping).size != damping.size
+        or numpy.any(targets < 0)
+        or numpy.any(damping < 0)
+        or numpy.any(targets >= state_size)
+        or numpy.any(damping >= state_size)
+    )
+
+
+def _forced_collision_midpoint_step(
+    initial: numpy.ndarray,
+    *,
+    dt: float,
+    left: float,
+    right: float,
+    target_indices: numpy.ndarray,
+    damping_indices: numpy.ndarray,
+    rhs: Callable[..., numpy.ndarray],
+    operator: Callable[..., tuple[numpy.ndarray, numpy.ndarray]],
+) -> numpy.ndarray:
+    """Advance a forced collision block on the existing substep schedule."""
+
+    state = numpy.asarray(initial, dtype=float)
+    targets = numpy.asarray(target_indices, dtype=int)
+    damping = numpy.asarray(damping_indices, dtype=int)
+    if state.ndim != 1 or targets.ndim != 1 or damping.ndim != 1:
+        raise ValueError(
+            "Collision midpoint requires one state and index rows"
+        )
+    if not numpy.isfinite(dt) or dt <= 0 or not 0 <= left < right <= 1:
+        raise ValueError("Collision midpoint indices or interval are invalid")
+    validate_indices = _collision_midpoint_indices_valid
+    if targets.nbytes + damping.nbytes > _COLLISION_INDEX_CACHE_ENTRY_BYTES:
+        # Do not let unusually large declarations expand the shared cache.
+        validate_indices = _collision_midpoint_indices_valid.__wrapped__
+    valid_indices = validate_indices(
+        state.size, targets.tobytes(), damping.tobytes()
+    )
+    if not valid_indices:
+        raise ValueError("Collision midpoint indices or interval are invalid")
+    midpoint = 0.5 * (left + right)
+
+    def coefficients(blend):
+        """Resolve the actual time-dependent declared collision operator."""
+
+        block, diagonal = operator(float(blend))
+        block = numpy.asarray(block, dtype=float)
+        diagonal = numpy.asarray(diagonal, dtype=float)
+        if block.shape != (targets.size, targets.size) or diagonal.shape != (
+            damping.size,
+        ):
+            raise ValueError("Collision midpoint operator shape differs")
+        if not numpy.all(numpy.isfinite(block)) or not numpy.all(
+            numpy.isfinite(diagonal)
+        ):
+            raise ValueError("Collision midpoint operator must be finite")
+        return block, diagonal
+
+    middle_block, middle_diagonal = coefficients(midpoint)
+    left_block, left_diagonal = coefficients(left)
+    full_exp, full_phi = _matrix_exponential_phi_one(dt * middle_block)
+    half_exp, half_phi = _matrix_exponential_phi_one(0.5 * dt * middle_block)
+    argument = dt * middle_diagonal
+    full_damping = numpy.exp(argument)
+    half_damping = numpy.exp(0.5 * argument)
+    full_damping_phi = _exponential_phi(argument, 1)
+    half_damping_phi = _exponential_phi(0.5 * argument, 1)
+
+    def apply(values, block, diagonal):
+        """Apply one block function without changing uncoupled states."""
+
+        result = values.copy()
+        result[targets] = block @ values[targets]
+        result[damping] *= diagonal
+        return result
+
+    first = numpy.asarray(rhs(left, state), dtype=float).copy()
+    if first.shape != state.shape:
+        raise ValueError("Collision midpoint RHS shape differs")
+    first[targets] += (left_block - middle_block) @ state[targets]
+    first[damping] += (left_diagonal - middle_diagonal) * state[damping]
+    middle = apply(state, half_exp, half_damping) + 0.5 * dt * apply(
+        first, half_phi, half_damping_phi
+    )
+    second = numpy.asarray(rhs(midpoint, middle), dtype=float)
+    if second.shape != state.shape:
+        raise ValueError("Collision midpoint RHS shape differs")
+    result = apply(state, full_exp, full_damping) + dt * apply(
+        second, full_phi, full_damping_phi
+    )
+    if not numpy.all(numpy.isfinite(result)):
+        raise FloatingPointError(
+            "Collision midpoint produced non-finite state"
+        )
+    return result
+
+
 def _integrate_batched_rk4(
     initial_states: numpy.ndarray,
     eta_grid: numpy.ndarray,
@@ -828,6 +1175,7 @@ def _integrate_batched_rk4(
     relaxation_rate: Callable[..., numpy.ndarray] | None = None,
     split_interval_ratio: float | None = None,
     checkpoint: Any | None = None,
+    collision_midpoint: Callable[..., Any] | None = None,
 ) -> tuple[numpy.ndarray, numpy.ndarray, BatchedEvolutionStats]:
     """Integrate mode rows on a shared grid with a common RK4 schedule.
 
@@ -858,6 +1206,10 @@ def _integrate_batched_rk4(
     if eta_values.ndim != 1 or eta_values.size < 1:
         raise ValueError("Batched evolution requires a one-dimensional grid")
     mode_count = int(states.shape[0])
+    if collision_midpoint is not None and (
+        mode_count != 1 or relaxation_slot is not None
+    ):
+        raise ValueError("Collision midpoint requires one unrelaxed mode")
     interval_count = max(int(eta_values.size) - 1, 0)
     required = numpy.asarray(required_substeps, dtype=int)
     if required.ndim == 0:
@@ -1087,6 +1439,35 @@ def _integrate_batched_rk4(
             blend_start = substep_index / float(substep_count)
             blend_mid = (substep_index + 0.5) / float(substep_count)
             blend_end = (substep_index + 1.0) / float(substep_count)
+            if collision_midpoint is not None:
+                candidate, attempted_stages = collision_midpoint(
+                    states,
+                    step_index=step_index,
+                    left=blend_start,
+                    right=blend_end,
+                    dt=sub_dt,
+                    active=interval_active,
+                )
+                rk_stage_count += int(attempted_stages)
+                if candidate is not None:
+                    candidate = numpy.asarray(candidate, dtype=float)
+                    if candidate.shape != states.shape or not numpy.all(
+                        numpy.isfinite(candidate)
+                    ):
+                        raise ValueError("Collision midpoint state is invalid")
+                    states = candidate
+                    completed_work += mode_count
+                    if progress is not None and (
+                        (substep_index + 1) % 64 == 0
+                        or substep_index + 1 == substep_count
+                    ):
+                        progress(
+                            completed_work,
+                            scheduled_work,
+                            interval=step_index + 1,
+                            intervals=interval_count,
+                        )
+                    continue
             if pre_step is not None:
                 states = pre_step(
                     states,
@@ -3338,6 +3719,165 @@ def _tight_coupling_is_active(
     )
 
 
+class _BoundedRawGraphContext(MutableMapping):
+    """Resolve raw graph rows on demand within a retained byte budget."""
+
+    def __init__(self, base, execution_plan, eta_grid, *, cache_bytes):
+        """Bind read-only graph inputs and a budget for computed rows."""
+
+        self.base = base
+        self.execution_plan = execution_plan
+        self.eta_grid = eta_grid
+        self.cache_limit = int(cache_bytes)
+        if self.cache_limit < 0:
+            raise ValueError("Raw graph cache budget must be nonnegative")
+        self.cached_bytes = 0
+        self._bindings = {}
+        self._recipes = {}
+        self._cache = OrderedDict()
+
+    def __contains__(self, name):
+        """Recognize evicted values without recomputing them."""
+
+        return (
+            name in self._bindings
+            or name in self._cache
+            or name in self.base
+            or name in self._recipes
+        )
+
+    def __iter__(self):
+        """Expose the same symbol inventory as an eager graph context."""
+
+        return iter(
+            dict.fromkeys((*self.base, *self._bindings, *self._recipes))
+        )
+
+    def __len__(self):
+        """Count distinct input and declared symbols."""
+
+        return sum(1 for _ in self)
+
+    def __setitem__(self, name, value):
+        """Keep explicit bindings independent of the computed row cache."""
+
+        self._discard_cached(name)
+        self._recipes.pop(name, None)
+        self._bindings[name] = value
+
+    def __delitem__(self, name):
+        """Remove a local binding or recipe; input mappings stay untouched."""
+
+        if name not in self._bindings and name not in self._recipes:
+            raise KeyError(name)
+        self._bindings.pop(name, None)
+        self._recipes.pop(name, None)
+        self._discard_cached(name)
+
+    def _discard_cached(self, name):
+        """Release one cached row and its accounted size."""
+
+        entry = self._cache.pop(name, None)
+        if entry is not None:
+            self.cached_bytes -= entry[1]
+
+    def bind_graph_step(self, step, value, *, derivative):
+        """Save a declaration and retain its result when space permits."""
+
+        name = step.output_name
+        self._recipes[name] = (step, derivative)
+        self._discard_cached(name)
+        array = numpy.asarray(value)
+        size = int(array.nbytes)
+        if array.dtype.hasobject:
+            size += sum(sys.getsizeof(item) for item in array.flat)
+        while self._cache and self.cached_bytes + size > self.cache_limit:
+            self._discard_cached(next(iter(self._cache)))
+        if size <= self.cache_limit:
+            self._cache[name] = (value, size)
+            self.cached_bytes += size
+
+    def __getitem__(self, name):
+        """Recreate evicted graph rows without recursive Python calls."""
+
+        if name in self._bindings:
+            return self._bindings[name]
+        if name in self._cache:
+            self._cache.move_to_end(name)
+            return self._cache[name][0]
+        if name in self.base:
+            return self.base[name]
+        if name not in self._recipes:
+            raise KeyError(name)
+
+        stack = [(name, 0, {})]
+        active = {name}
+        while stack:
+            current, position, inputs = stack[-1]
+            step, derivative = self._recipes[current]
+            if derivative:
+                dependencies = [step.variable]
+                if self.eta_grid is None:
+                    dependencies.append(step.slot_name)
+                else:
+                    coordinate = str(
+                        step.wrt
+                        or self.execution_plan.runtime_spec.evolution_variable
+                    )
+                    if (
+                        coordinate
+                        not in _LEGACY_DECLARED_EVOLUTION_COORDINATES
+                    ):
+                        dependencies.append(coordinate)
+            else:
+                dependencies = list(step.dependencies)
+            dependencies = tuple(dict.fromkeys(dependencies))
+            if position < len(dependencies):
+                dependency = dependencies[position]
+                if dependency in self._bindings:
+                    inputs[dependency] = self._bindings[dependency]
+                elif dependency in self._cache:
+                    self._cache.move_to_end(dependency)
+                    inputs[dependency] = self._cache[dependency][0]
+                elif dependency in self.base:
+                    inputs[dependency] = self.base[dependency]
+                elif dependency in active:
+                    raise ValueError(
+                        "Declared raw graph contains a dependency cycle: "
+                        + str(dependency)
+                    )
+                elif dependency in self._recipes:
+                    active.add(dependency)
+                    stack.append((dependency, 0, {}))
+                    continue
+                else:
+                    raise KeyError(dependency)
+                stack[-1] = (current, position + 1, inputs)
+                continue
+
+            one_step = SimpleNamespace(
+                runtime_spec=self.execution_plan.runtime_spec,
+                derivative_steps=(step,) if derivative else (),
+                value_steps=() if derivative else (step,),
+            )
+            local = _resolve_declared_graph_context(
+                dict(inputs),
+                None,
+                eta_grid=self.eta_grid,
+                execution_plan=one_step,
+            )
+            value = local[current]
+            self.bind_graph_step(step, value, derivative=derivative)
+            stack.pop()
+            active.remove(current)
+            if not stack:
+                return value
+            parent, parent_position, parent_inputs = stack[-1]
+            parent_inputs[current] = value
+            stack[-1] = (parent, parent_position + 1, parent_inputs)
+        raise KeyError(name)
+
+
 class _BoundedScaledGraphContext(ScaledContext):
     """Recompute evicted declared values within a bounded retained cache."""
 
@@ -3723,7 +4263,7 @@ def _resolve_scaled_graph_context(
 
 
 def _resolve_declared_graph_context(
-    context: dict[str, Any],
+    context: MutableMapping[str, Any],
     perturbation_data: Any,
     *,
     allow_partial: bool = False,
@@ -3731,7 +4271,7 @@ def _resolve_declared_graph_context(
     execution_plan: _DeclaredGraphExecutionPlan | None,
     suppressed_outputs: Mapping[str, Any] | None = None,
     required_names: set[str] | None = None,
-) -> dict[str, Any]:
+) -> MutableMapping[str, Any]:
     """Resolve derivative symbols, derived expressions, and relations."""
 
     if execution_plan is None:
@@ -3753,7 +4293,11 @@ def _resolve_declared_graph_context(
             if slot_index is None or step.slot_name not in context:
                 unresolved = True
                 continue
-            context[step.output_name] = context[step.slot_name]
+            value = context[step.slot_name]
+            if isinstance(context, _BoundedRawGraphContext):
+                context.bind_graph_step(step, value, derivative=True)
+            else:
+                context[step.output_name] = value
         with numpy.errstate(divide="ignore", invalid="ignore", over="ignore"):
             for step in execution_plan.value_steps:
                 if step.output_name not in required_names:
@@ -3774,12 +4318,13 @@ def _resolve_declared_graph_context(
                 ):
                     unresolved = True
                     break
-                context[step.output_name] = (
-                    _evaluate_compiled_expression_noerr(
-                        step.compiled_expression,
-                        context,
-                    )
+                value = _evaluate_compiled_expression_noerr(
+                    step.compiled_expression, context
                 )
+                if isinstance(context, _BoundedRawGraphContext):
+                    context.bind_graph_step(step, value, derivative=False)
+                else:
+                    context[step.output_name] = value
         if not unresolved:
             return context
 
@@ -3809,7 +4354,11 @@ def _resolve_declared_graph_context(
                 if slot_index is None or step.slot_name not in context:
                     next_derivatives.append(step)
                     continue
-                context[step.output_name] = context[step.slot_name]
+                value = context[step.slot_name]
+                if isinstance(context, _BoundedRawGraphContext):
+                    context.bind_graph_step(step, value, derivative=True)
+                else:
+                    context[step.output_name] = value
                 progress = True
                 continue
             coordinate_name = str(step.wrt or runtime_spec.evolution_variable)
@@ -3858,7 +4407,12 @@ def _resolve_declared_graph_context(
                         f"derivative symbol '{step.output_name}'."
                     )
                 derivative_value = derivative_eta / coordinate_rate
-            context[step.output_name] = derivative_value
+            if isinstance(context, _BoundedRawGraphContext):
+                context.bind_graph_step(
+                    step, derivative_value, derivative=True
+                )
+            else:
+                context[step.output_name] = derivative_value
             progress = True
 
         next_values: list[_DeclaredValueStep] = []
@@ -3888,12 +4442,13 @@ def _resolve_declared_graph_context(
                 if missing:
                     next_values.append(step)
                     continue
-                context[step.output_name] = (
-                    _evaluate_compiled_expression_noerr(
-                        step.compiled_expression,
-                        context,
-                    )
+                value = _evaluate_compiled_expression_noerr(
+                    step.compiled_expression, context
                 )
+                if isinstance(context, _BoundedRawGraphContext):
+                    context.bind_graph_step(step, value, derivative=False)
+                else:
+                    context[step.output_name] = value
                 progress = True
 
         if progress:

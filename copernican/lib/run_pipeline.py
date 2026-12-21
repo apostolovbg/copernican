@@ -217,19 +217,30 @@ def execute_run_pipeline(
         sampling_walkers = int(sampling_plan["n_walkers"])
         sampling_pool = sampling_plan.get("pool_size")
         sampling_cmb_batch = int(sampling_plan.get("cmb_batch_size", 0))
-        sampling_cmb_timeout = float(
-            sampling_plan.get("cmb_evaluation_timeout_seconds", 300.0)
+        sampling_cmb_timeout = sampling_plan.get(
+            "cmb_evaluation_timeout_seconds", 0.0
+        )
+        if isinstance(sampling_cmb_timeout, bool):
+            raise ValueError(
+                "cmb_evaluation_timeout_seconds must be a finite "
+                "nonnegative number"
+            )
+        sampling_cmb_timeout = float(sampling_cmb_timeout)
+        timeout_label = (
+            f"{sampling_cmb_timeout:g} seconds"
+            if sampling_cmb_timeout
+            else "disabled"
         )
         pool_label = sampling_pool if sampling_pool is not None else "auto"
         logger.info(
             "Sampler configuration: steps=%d, burn-in=%d, walkers=%d, "
-            "pool=%s, cmb_batch=%d, cmb_timeout=%.1fs",
+            "pool=%s, cmb_batch=%d, cmb_timeout=%s",
             sampling_steps,
             sampling_burn_in,
             sampling_walkers,
             pool_label,
             sampling_cmb_batch,
-            sampling_cmb_timeout,
+            timeout_label,
         )
         console_output.write(
             f"Configured sampler: steps {sampling_steps}, burn-in "
@@ -241,9 +252,7 @@ def execute_run_pipeline(
         console_output.write(
             f"CMB batch size {sampling_cmb_batch or 'disabled'}."
         )
-        console_output.write(
-            f"CMB proposal timeout {sampling_cmb_timeout:g} seconds."
-        )
+        console_output.write(f"CMB worker proposal timeout {timeout_label}.")
 
     fit_fn, _ = resolve_sampler_function(sampler_module)
 
@@ -340,7 +349,7 @@ def execute_run_pipeline(
             console_output.write(f"  Walkers: {sampling_walkers}")
             console_output.write(f"  Worker pool: {pool_label}")
             console_output.write(
-                f"  CMB proposal timeout: {sampling_cmb_timeout:g} seconds"
+                f"  CMB worker proposal timeout: {timeout_label}"
             )
             console_output.write("  Starting test-model sampler...")
             console_output.write("")

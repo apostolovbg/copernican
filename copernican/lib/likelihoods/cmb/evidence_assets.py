@@ -20,6 +20,8 @@ import numpy
 
 from .contracts import _jsonable
 
+_ARRAY_BLOCK_CELLS = 131_072
+
 
 @dataclass(frozen=True)
 class RetainedArrayInfo:
@@ -35,6 +37,66 @@ def _file_sha256(path):
 
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _finite_array_digest(array):
+    """Hash C-order array bytes and check finiteness in bounded blocks."""
+
+    digest = hashlib.sha256()
+    for block in numpy.nditer(
+        array,
+        flags=["external_loop", "buffered", "zerosize_ok"],
+        order="C",
+        buffersize=_ARRAY_BLOCK_CELLS,
+    ):
+        if not numpy.all(numpy.isfinite(block)):
+            return None
+        digest.update(memoryview(numpy.ascontiguousarray(block)).cast("B"))
+    return digest.hexdigest()
+
+
+def _read_array_into(archive, name, destination, description):
+    """Read one NPY member directly into an owned writable array view."""
+
+    if (
+        not isinstance(destination, numpy.ndarray)
+        or not destination.flags.writeable
+        or destination.dtype.str != description["dtype"]
+        or list(destination.shape) != description["shape"]
+    ):
+        raise ValueError(f"numerical array destination differs: {name}")
+    with archive.zip.open(name + ".npy") as member:
+        version = numpy.lib.format.read_magic(member)
+        if version == (1, 0):
+            shape, fortran_order, dtype = (
+                numpy.lib.format.read_array_header_1_0(member)
+            )
+        elif version in ((2, 0), (3, 0)):
+            shape, fortran_order, dtype = (
+                numpy.lib.format.read_array_header_2_0(member)
+            )
+        else:
+            raise ValueError(f"unsupported numerical array version: {name}")
+        if shape != destination.shape or dtype != destination.dtype:
+            raise ValueError(f"retained numerical array differs: {name}")
+        with numpy.nditer(
+            destination,
+            flags=["external_loop", "buffered", "zerosize_ok"],
+            op_flags=["readwrite"],
+            order="F" if fortran_order else "C",
+            buffersize=_ARRAY_BLOCK_CELLS,
+        ) as blocks:
+            for block in blocks:
+                size = block.size * dtype.itemsize
+                chunk_bytes = member.read(size)
+                if len(chunk_bytes) != size:
+                    raise ValueError(
+                        f"retained numerical array differs: {name}"
+                    )
+                block[...] = numpy.frombuffer(chunk_bytes, dtype=dtype)
+        if member.read(1):
+            raise ValueError(f"retained numerical array differs: {name}")
+    return destination.view()
 
 
 def contained_path(root, relative):
@@ -115,16 +177,19 @@ def write_array_products(root, relative_stem, products):
 
         if isinstance(value, numpy.ndarray):
             array = numpy.asarray(value)
-            if array.dtype.kind not in "biufc" or not numpy.all(
-                numpy.isfinite(array)
-            ):
+            digest = (
+                _finite_array_digest(array)
+                if array.dtype.kind in "biufc"
+                else None
+            )
+            if digest is None:
                 raise ValueError("retained numerical arrays must be finite")
             name = f"array_{len(arrays)}"
             arrays[name] = array
             descriptions[name] = {
                 "dtype": array.dtype.str,
                 "shape": list(array.shape),
-                "sha256": hashlib.sha256(array.tobytes()).hexdigest(),
+                "sha256": digest,
             }
             return {"kind": "array", "key": name}
         if isinstance(value, Mapping):
@@ -177,11 +242,14 @@ def write_array_products(root, relative_stem, products):
     )
 
 
-def read_array_products(root, entry, *, materialize=False, array_paths=()):
+def read_array_products(
+    root, entry, *, materialize=False, array_paths=(), array_destinations=None
+):
     """Verify each saved array, using bounded memory during ordinary readback.
 
     Validation visits arrays separately. Rendering or a small consumer may
     explicitly materialize them; normal verification retains only metadata.
+    Selected arrays can instead be streamed into caller-owned destinations.
     """
 
     manifest = read_json_artifact(root, entry)
@@ -192,7 +260,9 @@ def read_array_products(root, entry, *, materialize=False, array_paths=()):
         raise ValueError("numerical product binary digest differs")
     loaded = {}
     selected = set()
-    for path in array_paths:
+    destinations = {}
+    requested_destinations = array_destinations or {}
+    for path in (*array_paths, *requested_destinations):
         node = manifest["products"]
         for name in path:
             if (
@@ -206,18 +276,32 @@ def read_array_products(root, entry, *, materialize=False, array_paths=()):
         if not isinstance(node, dict) or node.get("kind") != "array":
             raise ValueError("selected numerical product is not an array")
         selected.add(node["key"])
+        if tuple(path) in requested_destinations:
+            name = node["key"]
+            if name in destinations:
+                raise ValueError("numerical array destinations overlap")
+            destinations[name] = requested_destinations[tuple(path)]
     with numpy.load(binary, allow_pickle=False) as archive:
         if set(archive.files) != set(manifest["arrays"]):
             raise ValueError("numerical array inventory differs")
         for name, description in manifest["arrays"].items():
-            array = archive[name]
+            array = (
+                _read_array_into(
+                    archive, name, destinations[name], description
+                )
+                if name in destinations
+                else archive[name]
+            )
+            digest = (
+                _finite_array_digest(array)
+                if array.dtype.kind in "biufc"
+                else None
+            )
             if (
                 array.dtype.str != description["dtype"]
                 or list(array.shape) != description["shape"]
-                or array.dtype.kind not in "biufc"
-                or not numpy.all(numpy.isfinite(array))
-                or hashlib.sha256(array.tobytes()).hexdigest()
-                != description["sha256"]
+                or digest is None
+                or digest != description["sha256"]
             ):
                 raise ValueError(f"retained numerical array differs: {name}")
             if materialize or name in selected:

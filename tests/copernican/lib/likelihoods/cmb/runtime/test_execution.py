@@ -1,5 +1,6 @@
 """Focused tests for declared CMB numerical execution."""
 
+import math
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
@@ -12,6 +13,542 @@ from copernican.lib.likelihoods.cmb.runtime import execution
 
 class ExecutionModuleTestCase(unittest.TestCase):
     """Exercise public numerical execution composition directly."""
+
+    def test_ode_retry_candidate_bounds_resident_memory_and_keeps_mappings(
+        self,
+    ):
+        """Retain one immutable trajectory without copying a large mapping."""
+
+        import tempfile
+        from pathlib import Path
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+            ScaledArray,
+        )
+
+        state = {"candidate": None, "reused": 0}
+        small = {
+            "evolution_eta": numpy.array([0.0, 1.0, 2.0]),
+            "evolution_histories": {"signal": numpy.array([1.0, 2.0, 3.0])},
+            "initial_state": numpy.array([1.0]),
+        }
+        execution._hold_ode_retry_candidate(state, ("small",), small)
+        candidate = state["candidate"]
+        self.assertIs(candidate.histories, small["evolution_histories"])
+        self.assertFalse(candidate.histories["signal"].flags.writeable)
+        self.assertFalse(candidate.initial_state.flags.writeable)
+
+        count = execution._ODE_RETRY_RESIDENT_LIMIT_BYTES // 8 + 1
+        eta = numpy.linspace(0.0, 1.0, count)
+        large = {
+            "evolution_eta": eta,
+            "evolution_histories": {"signal": numpy.zeros(count)},
+            "initial_state": numpy.array([0.0]),
+        }
+        execution._hold_ode_retry_candidate(
+            state, ("large",), large, replace=True
+        )
+        self.assertIsNone(state["candidate"])
+        del large
+        backing = numpy.zeros(count)
+        view = {
+            "evolution_eta": numpy.array([0.0, 1.0, 2.0]),
+            "evolution_histories": {"signal": backing[:3]},
+            "initial_state": numpy.array([0.0]),
+        }
+        execution._hold_ode_retry_candidate(state, ("view",), view)
+        self.assertIsNone(state["candidate"])
+        with tempfile.TemporaryDirectory() as directory:
+            mapping = numpy.memmap(
+                Path(directory) / "history.bin",
+                dtype=float,
+                mode="w+",
+                shape=(1, 3, count // 3 + 1),
+            )
+            histories = NormalizedHistories(
+                {"signal": mapping[0, :, 0]}, ScaledArray([0.75], [-2148])
+            )
+            execution._hold_ode_retry_candidate(
+                state,
+                ("mapped",),
+                {
+                    "evolution_eta": numpy.array([0.0, 1.0, 2.0]),
+                    "evolution_histories": histories,
+                    "initial_state": numpy.array([0.0]),
+                },
+            )
+            self.assertIs(state["candidate"].histories, histories)
+            self.assertEqual(int(histories.scales.exponent[0]), -2148)
+            self.assertFalse(histories.scales.exponent.flags.writeable)
+            state["candidate"] = None
+            del histories
+            mapping._mmap.close()
+
+    def test_continuous_tolerance_refinement_rejects_false_grid_pass(self):
+        """An analytic growth mode exposes grid-only BDF false convergence."""
+
+        import gc as garbage_collector
+        import weakref
+
+        from copernican.lib.likelihoods.cmb.runtime import (
+            history_store,
+            mode_evolution,
+            scaled_arithmetic,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        def declaration(rate, rtol, atol, *, fail=True, budget=False):
+            raw = test_cmb._analytic_signal_contract(decay_rate=-rate)
+            raw["perturbations"]["equations"]["evolve_signal_mode"]["lhs"][
+                "wrt"
+            ] = "eta"
+            raw["perturbations"]["initial_conditions"]["signal_seed"][
+                "target"
+            ]["wrt"] = "eta"
+            raw["model_parameters"]["seed"] = math.exp(-500.0)
+            raw["numerical"].update(
+                k_sample_count=2,
+                k_min=0.001,
+                k_max=0.02,
+                eta_sample_count=128,
+                evolution_eta_sample_count=16385,
+                ode_rtol=rtol,
+                ode_atol=atol,
+            )
+            raw["perturbations"]["numerics"] = dict(raw["numerical"])
+            raw["perturbations"]["accuracy_controls"] = {
+                "adaptive_evolution": {
+                    "minimum_nodes": 16385,
+                    "maximum_nodes": 16385,
+                    "relative_tolerance": 0.005,
+                    "absolute_tolerance": 1e-12,
+                },
+                "runtime_envelope": "bounded",
+                "fail_on_nonconvergence": fail,
+            }
+            if budget:
+                accuracy = raw["perturbations"]["accuracy_controls"]
+                for name in ("adaptive_source", "adaptive_projection"):
+                    accuracy[name] = {
+                        "minimum_nodes": 128,
+                        "maximum_nodes": 256,
+                        "relative_tolerance": 0.005,
+                        "absolute_tolerance": 1e-12,
+                    }
+                accuracy["observable_error_budget"] = {"enabled": True}
+            return test_cmb._prepare_declared_contract(raw)
+
+        class GridSeen(BaseException):
+            pass
+
+        grids = []
+
+        def capture_grid(inputs):
+            runtime = mode_evolution.build_declared_mode_evolution(inputs)
+            grids.append(runtime.mode_grids_for_k(0.001)[0]["eta"])
+            raise GridSeen()
+
+        self.addCleanup(execution.cache.clear_cmb_caches)
+        with (
+            mock.patch.object(
+                execution, "build_declared_mode_evolution", capture_grid
+            ),
+            self.assertRaises(GridSeen),
+        ):
+            execution._compute_custom_cmb_spectrum_data_impl(
+                declaration(0.0, 1e-5, 1e-8),
+                (20,),
+                source_probe=(0.001,),
+                requested_spectra=("TT",),
+                performance_timer=execution.PhaseTimer(),
+            )
+        rate = 500.0 / float(grids[0][-1] - grids[0][0])
+        original_integrate = (
+            mode_evolution._integrate_scaled_continuous_history
+        )
+        for version in (None, "test-normalized"):
+            calls = []
+
+            def observe(*args, **kwargs):
+                calls.append((kwargs["rtol"], kwargs["atol"]))
+                return original_integrate(*args, **kwargs)
+
+            execution.cache.clear_cmb_caches()
+            with (
+                self.subTest(normalized=version),
+                mock.patch.object(
+                    scaled_arithmetic, "_NORMALIZED_BDF_VERSION", version
+                ),
+                mock.patch.object(
+                    mode_evolution,
+                    "_integrate_scaled_continuous_history",
+                    side_effect=observe,
+                ),
+                self.assertRaises(
+                    execution.AdaptiveNonConvergenceError
+                ) as caught,
+            ):
+                execution._compute_custom_cmb_spectrum_data_impl(
+                    declaration(rate, 1e-5, 1e-8),
+                    (20,),
+                    requested_spectra=("TT",),
+                    performance_timer=execution.PhaseTimer(),
+                )
+            self.assertEqual(
+                caught.exception.label, "continuous integration tolerance"
+            )
+            self.assertLess(
+                caught.exception.evidence["grid_relative_error"], 0.005
+            )
+            self.assertGreater(
+                caught.exception.evidence["ode_relative_error"], 0.005
+            )
+            self.assertEqual(
+                caught.exception.failed_products,
+                (caught.exception.evidence["worst_history"],),
+            )
+            self.assertTrue(any(rtol == 1e-5 for rtol, _ in calls))
+            self.assertTrue(
+                any(numpy.isclose(rtol, 1e-6) for rtol, _ in calls)
+            )
+
+        execution.cache.clear_cmb_caches()
+        diagnostic = execution._compute_custom_cmb_spectrum_data_impl(
+            declaration(rate, 1e-5, 1e-8, fail=False),
+            (20,),
+            requested_spectra=("TT",),
+            performance_timer=execution.PhaseTimer(),
+        )
+        unresolved = diagnostic.runtime_envelope[
+            "scalar_evolution_convergence"
+        ]
+        self.assertFalse(unresolved["converged"])
+        self.assertEqual(unresolved["ode_tolerance"]["status"], "unresolved")
+        self.assertGreater(unresolved["relative_error"], 0.005)
+
+        execution.cache.clear_cmb_caches()
+        result = execution._compute_custom_cmb_spectrum_data_impl(
+            declaration(rate, 1e-6, 1e-9),
+            (20,),
+            requested_spectra=("TT",),
+            performance_timer=execution.PhaseTimer(),
+        )
+        report = result.runtime_envelope["scalar_evolution_convergence"]
+        self.assertTrue(report["converged"])
+        self.assertEqual(report["ode_tolerance"]["status"], "converged")
+        self.assertEqual(
+            report["ode_tolerance"]["mode_count"], report["mode_count"]
+        )
+        self.assertGreater(report["ode_tolerance"]["relative_error"], 0.0)
+        self.assertLess(report["relative_error"], 0.005)
+
+        execution.cache.clear_cmb_caches()
+        promoted_solves = []
+
+        def observe_promoted(*args, **kwargs):
+            promoted_solves.append((kwargs["rtol"], len(args[2])))
+            return original_integrate(*args, **kwargs)
+
+        with mock.patch.object(
+            mode_evolution,
+            "_integrate_scaled_continuous_history",
+            side_effect=observe_promoted,
+        ):
+            promoted = execution._compute_custom_cmb_spectrum_data(
+                declaration(rate, 1e-5, 1e-8),
+                (20,),
+                requested_spectra=("TT",),
+            )
+        attempts = promoted.runtime_envelope["automatic_resolution_refinement"]
+        self.assertEqual(attempts[0]["axis"], "ode_tolerance")
+        self.assertAlmostEqual(attempts[0]["next_ode_rtol"], 1e-6)
+        self.assertEqual(
+            promoted.runtime_envelope["ode_tolerance_reference_reuse_count"],
+            1,
+        )
+        self.assertEqual(
+            promoted.runtime_envelope["scalar_evolution_convergence"][
+                "ode_tolerance"
+            ]["status"],
+            "converged",
+        )
+        execution.cache.clear_cmb_caches()
+        exact_cold = execution._compute_custom_cmb_spectrum_data_impl(
+            declaration(
+                rate,
+                attempts[0]["next_ode_rtol"],
+                attempts[0]["next_ode_atol"],
+            ),
+            (20,),
+            requested_spectra=("TT",),
+            performance_timer=execution.PhaseTimer(),
+        )
+        report = exact_cold.runtime_envelope["scalar_evolution_convergence"]
+        same_grid_solves = [
+            item
+            for item in promoted_solves
+            if numpy.isclose(item[0], 1e-6) and item[1] == 16385
+        ]
+        self.assertEqual(len(same_grid_solves), len(promoted.k_grid))
+        numpy.testing.assert_array_equal(
+            promoted.spectra["TT"], exact_cold.spectra["TT"]
+        )
+        for name in exact_cold.transfer_components:
+            numpy.testing.assert_array_equal(
+                promoted.transfer_components[name],
+                exact_cold.transfer_components[name],
+            )
+        self.assertEqual(
+            promoted.runtime_envelope["scalar_evolution_convergence"], report
+        )
+
+        retain_candidate = execution._hold_ode_retry_candidate
+        for mutation in ("identity", "initial"):
+            solves = []
+
+            def damage_candidate(state, key, sink, **kwargs):
+                retain_candidate(state, key, sink, **kwargs)
+                candidate = state["candidate"]
+                if candidate is None:
+                    return
+                if mutation == "identity":
+                    state["candidate"] = replace(
+                        candidate, key=(*candidate.key, "changed")
+                    )
+                else:
+                    changed = candidate.initial_state.copy()
+                    changed[0] = numpy.nextafter(changed[0], numpy.inf)
+                    state["candidate"] = replace(
+                        candidate, initial_state=changed
+                    )
+
+            def observe_cold(*args, **kwargs):
+                solves.append((kwargs["rtol"], len(args[2])))
+                return original_integrate(*args, **kwargs)
+
+            execution.cache.clear_cmb_caches()
+            with (
+                self.subTest(candidate_mutation=mutation),
+                mock.patch.object(
+                    execution,
+                    "_hold_ode_retry_candidate",
+                    side_effect=damage_candidate,
+                ),
+                mock.patch.object(
+                    mode_evolution,
+                    "_integrate_scaled_continuous_history",
+                    side_effect=observe_cold,
+                ),
+            ):
+                cold = execution._compute_custom_cmb_spectrum_data(
+                    declaration(rate, 1e-5, 1e-8),
+                    (20,),
+                    requested_spectra=("TT",),
+                )
+            self.assertEqual(
+                cold.runtime_envelope["ode_tolerance_reference_reuse_count"],
+                0,
+            )
+            same_grid_solves = [
+                item
+                for item in solves
+                if numpy.isclose(item[0], 1e-6) and item[1] == 16385
+            ]
+            self.assertEqual(len(same_grid_solves), len(cold.k_grid) + 1)
+            numpy.testing.assert_array_equal(
+                cold.spectra["TT"], exact_cold.spectra["TT"]
+            )
+            self.assertEqual(
+                cold.runtime_envelope["scalar_evolution_convergence"], report
+            )
+
+        candidates = []
+        mappings = []
+
+        def observe_mapping(state, key, sink, **kwargs):
+            retain_candidate(state, key, sink, **kwargs)
+            candidate = state["candidate"]
+            if candidate is not None:
+                histories = candidate.histories
+                self.assertIsInstance(
+                    histories, scaled_arithmetic.NormalizedHistories
+                )
+                root = history_store._mapped_history_root(
+                    next(iter(histories.normalized.values()))
+                )
+                self.assertIsNotNone(root)
+                candidates.append(weakref.ref(candidate))
+                mappings.append(weakref.ref(root))
+
+        execution.cache.clear_cmb_caches()
+        with (
+            mock.patch.object(
+                scaled_arithmetic, "_NORMALIZED_BDF_VERSION", "test-normalized"
+            ),
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(
+                execution, "_hold_ode_retry_candidate", new=observe_mapping
+            ),
+        ):
+            normalized = execution._compute_custom_cmb_spectrum_data(
+                declaration(rate, 1e-5, 1e-8),
+                (20,),
+                requested_spectra=("TT",),
+            )
+        self.assertEqual(
+            normalized.runtime_envelope["ode_tolerance_reference_reuse_count"],
+            1,
+        )
+        self.assertTrue(candidates)
+        execution.cache.clear_cmb_caches()
+        with (
+            mock.patch.object(
+                scaled_arithmetic, "_NORMALIZED_BDF_VERSION", "test-normalized"
+            ),
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(execution, "_hold_ode_retry_candidate"),
+        ):
+            normalized_cold = execution._compute_custom_cmb_spectrum_data(
+                declaration(rate, 1e-5, 1e-8),
+                (20,),
+                requested_spectra=("TT",),
+            )
+        self.assertEqual(
+            normalized_cold.runtime_envelope[
+                "ode_tolerance_reference_reuse_count"
+            ],
+            0,
+        )
+        numpy.testing.assert_array_equal(
+            normalized.spectra["TT"], normalized_cold.spectra["TT"]
+        )
+        for name in normalized.transfer_components:
+            numpy.testing.assert_array_equal(
+                normalized.transfer_components[name],
+                normalized_cold.transfer_components[name],
+            )
+        self.assertEqual(
+            normalized.runtime_envelope["scalar_evolution_convergence"],
+            normalized_cold.runtime_envelope["scalar_evolution_convergence"],
+        )
+        execution.cache.clear_cmb_caches()
+        garbage_collector.collect()
+        self.assertTrue(all(ref() is None for ref in candidates))
+        self.assertTrue(all(ref() is None for ref in mappings))
+
+        execution.cache.clear_cmb_caches()
+        budgeted = execution._compute_custom_cmb_spectrum_data_impl(
+            declaration(rate, 1e-6, 1e-9, fail=False, budget=True),
+            (20,),
+            requested_spectra=("TT",),
+            performance_timer=execution.PhaseTimer(),
+        )
+        ode_bound = budgeted.runtime_envelope["observable_axis_error_bounds"][
+            "ode_tolerance"
+        ]["TT"]
+        self.assertTrue(numpy.all(numpy.isfinite(ode_bound)))
+        self.assertGreater(float(numpy.max(ode_bound)), 0.0)
+
+    def test_observable_budget_sums_grid_and_ode_tolerance_errors(self):
+        """Do not let independent evolution errors cancel in a spectrum."""
+
+        from copernican.lib.likelihoods.cmb.runtime import convergence
+
+        controls = convergence.resolve_production_scalar_convergence(
+            {
+                "_engine_accuracy_controls": {
+                    "production_scalar_convergence": {
+                        "enabled": True,
+                        "required_spectra": ("TT",),
+                    }
+                }
+            }
+        )
+        result = SimpleNamespace(
+            spectra={"TT": numpy.ones(1)},
+            runtime_envelope={
+                "observable_axis_error_bounds": {
+                    "evolution": {"TT": numpy.array([0.003])},
+                    "ode_tolerance": {"TT": numpy.array([0.003])},
+                },
+                "scalar_evolution_convergence": {
+                    "ode_tolerance": {"required": True, "status": "converged"}
+                },
+            },
+        )
+        with self.assertRaises(
+            execution.AdaptiveNonConvergenceError
+        ) as caught:
+            execution._require_observable_budget(result, controls)
+        self.assertEqual(caught.exception.label, "observable-error-budget")
+        result.runtime_envelope["scalar_evolution_convergence"][
+            "ode_tolerance"
+        ]["status"] = "unavailable"
+        with self.assertRaises(
+            execution.AdaptiveNonConvergenceError
+        ) as caught:
+            execution._require_observable_budget(result, controls)
+        self.assertEqual(
+            caught.exception.label, "continuous integration tolerance"
+        )
+
+    def test_unavailable_tolerance_reference_is_never_certified(self):
+        """Expose a float-limited diagnostic and fail closed by default."""
+
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        def declaration(fail):
+            raw = test_cmb._analytic_signal_contract(decay_rate=0.0)
+            raw["numerical"].update(
+                k_sample_count=2,
+                evolution_eta_sample_count=128,
+                ode_rtol=100 * numpy.finfo(float).eps,
+            )
+            raw["perturbations"]["numerics"] = dict(raw["numerical"])
+            raw["perturbations"]["accuracy_controls"] = {
+                "adaptive_evolution": {
+                    "minimum_nodes": 128,
+                    "maximum_nodes": 128,
+                    "relative_tolerance": 0.005,
+                    "absolute_tolerance": 1e-12,
+                },
+                "runtime_envelope": "bounded",
+                "fail_on_nonconvergence": fail,
+            }
+            return test_cmb._prepare_declared_contract(raw)
+
+        self.addCleanup(execution.cache.clear_cmb_caches)
+        execution.cache.clear_cmb_caches()
+        with self.assertRaises(
+            execution.AdaptiveNonConvergenceError
+        ) as caught:
+            execution._compute_custom_cmb_spectrum_data_impl(
+                declaration(True),
+                (20,),
+                requested_spectra=("TT",),
+                performance_timer=execution.PhaseTimer(),
+            )
+        self.assertEqual(
+            caught.exception.evidence["reason"],
+            "floating_point_tolerance_limit",
+        )
+        execution.cache.clear_cmb_caches()
+        diagnostic = execution._compute_custom_cmb_spectrum_data_impl(
+            declaration(False),
+            (20,),
+            requested_spectra=("TT",),
+            performance_timer=execution.PhaseTimer(),
+        )
+        report = diagnostic.runtime_envelope["scalar_evolution_convergence"]
+        self.assertFalse(report["converged"])
+        self.assertEqual(report["ode_tolerance"]["status"], "unavailable")
+        self.assertEqual(
+            diagnostic.runtime_envelope["resolution_axis_evidence"][
+                "evolution"
+            ]["status"],
+            "unresolved",
+        )
 
     def test_observable_budget_covers_all_declared_standard_surfaces(self):
         """BB, TP and EP have numerical budgets alongside TT/TE/EE/PP."""
@@ -1437,6 +1974,68 @@ class ExecutionModuleTestCase(unittest.TestCase):
                     cold.transfer_components[name],
                 )
 
+    def test_explicit_generic_grid_invalidates_old_source_histories(self):
+        """A history from the formerly ignored grid count must not resume."""
+
+        import tempfile
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.history_store import (
+            retain_source_histories,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        class SourceKeySeen(BaseException):
+            pass
+
+        def capture_key(count):
+            raw = test_cmb._analytic_signal_contract()
+            if count is not None:
+                raw["numerical"]["evolution_eta_sample_count"] = count
+            contract = test_cmb._prepare_declared_contract(raw)
+            captured = []
+
+            def observe(key):
+                captured.append(key)
+                raise SourceKeySeen()
+
+            execution.cache.clear_cmb_caches()
+            with (
+                mock.patch.object(
+                    execution.cache, "get_cmb_source_history", observe
+                ),
+                self.assertRaises(SourceKeySeen),
+            ):
+                execution._compute_custom_cmb_spectrum_data_impl(
+                    contract,
+                    (20,),
+                    source_probe=(0.001,),
+                    requested_spectra=("TT",),
+                    performance_timer=execution.PhaseTimer(),
+                )
+            return captured[0]
+
+        self.addCleanup(execution.cache.clear_cmb_caches)
+        with tempfile.TemporaryDirectory() as directory:
+            identity = {"physical": "a" * 64, "numerical": "b" * 64}
+            with (
+                retain_durable_histories(directory, identity, "cases/test"),
+                retain_source_histories(max_bytes=0),
+            ):
+                key = capture_key(192)
+                self.assertEqual(key[-1], ("explicit_evolution_grid", 1))
+                self.assertNotEqual(capture_key(256), key)
+                legacy_key = key[:-1]
+                execution.cache.set_cmb_source_history(
+                    legacy_key, {"signal": numpy.array([1.0, 2.0])}
+                )
+                self.assertIsNotNone(
+                    execution.cache.get_cmb_source_history(legacy_key)
+                )
+                self.assertIsNone(execution.cache.get_cmb_source_history(key))
+
     def test_normalized_bdf_version_separates_durable_history_keys(self):
         """An altered BDF representation must miss previously saved work."""
 
@@ -1460,7 +2059,9 @@ class ExecutionModuleTestCase(unittest.TestCase):
         class NativeKeySeen(BaseException):
             pass
 
-        def probe(version):
+        def probe(
+            version, schema=scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA
+        ):
             found = {}
 
             def source_key(key):
@@ -1478,6 +2079,11 @@ class ExecutionModuleTestCase(unittest.TestCase):
                     "_NORMALIZED_BDF_VERSION",
                     version,
                     create=True,
+                ),
+                mock.patch.object(
+                    scaled_arithmetic,
+                    "_NORMALIZED_BDF_SCALE_SCHEMA",
+                    schema,
                 ),
                 mock.patch.object(
                     execution.cache,
@@ -1508,6 +2114,7 @@ class ExecutionModuleTestCase(unittest.TestCase):
             ):
                 for version in (None, "scaled-v1", "scaled-v2"):
                     captured[version] = probe(version)
+                captured["other-schema"] = probe("scaled-v1", "other-schema")
                 self.assertNotEqual(
                     captured[None]["source"], captured["scaled-v1"]["source"]
                 )
@@ -1522,6 +2129,11 @@ class ExecutionModuleTestCase(unittest.TestCase):
                     captured["scaled-v1"]["native"],
                     captured["scaled-v2"]["native"],
                 )
+                for kind in ("source", "native"):
+                    self.assertNotEqual(
+                        captured["scaled-v1"][kind],
+                        captured["other-schema"][kind],
+                    )
                 source = {"temperature": numpy.array([2.0, 3.0])}
                 execution.cache.set_cmb_source_history(
                     captured[None]["source"], source
@@ -1551,6 +2163,152 @@ class ExecutionModuleTestCase(unittest.TestCase):
                         captured["scaled-v1"]["native"]
                     )
                 )
+
+    def test_bdf_tolerance_reference_has_distinct_checkpoint_identity(self):
+        """A tighter same-grid solve cannot restore the baseline BDF state."""
+
+        import tempfile
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.history_store import (
+            retain_source_histories,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._analytic_signal_contract(decay_rate=0.0)
+        raw["numerical"].update(
+            k_sample_count=2, evolution_eta_sample_count=128
+        )
+        raw["perturbations"]["numerics"] = dict(raw["numerical"])
+        raw["perturbations"]["accuracy_controls"] = {
+            "adaptive_evolution": {
+                "minimum_nodes": 128,
+                "maximum_nodes": 128,
+                "relative_tolerance": 0.005,
+                "absolute_tolerance": 1e-12,
+            },
+            "runtime_envelope": "bounded",
+            "fail_on_nonconvergence": True,
+        }
+        contract = test_cmb._prepare_declared_contract(raw)
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        original_checkpoint = execution.BDFCheckpoint
+        keys = []
+
+        class TighterCheckpointSeen(BaseException):
+            pass
+
+        def capture(store, key):
+            keys.append(key)
+            if (
+                len(keys) > 1
+                and key[1] == keys[0][1]
+                and key[-1] != keys[0][-1]
+            ):
+                raise TighterCheckpointSeen()
+            return original_checkpoint(store, key, interval_seconds=3600)
+
+        self.addCleanup(execution.cache.clear_cmb_caches)
+        execution.cache.clear_cmb_caches()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            retain_durable_histories(
+                directory, identity, "cases/test", checkpoint_only=True
+            ),
+            retain_source_histories(max_bytes=0),
+            mock.patch.object(execution, "BDFCheckpoint", side_effect=capture),
+            self.assertRaises(TighterCheckpointSeen),
+        ):
+            execution._compute_custom_cmb_spectrum_data_impl(
+                contract,
+                (20,),
+                requested_spectra=("TT",),
+                performance_timer=execution.PhaseTimer(),
+            )
+        self.assertEqual(keys[0][1], keys[-1][1])
+        self.assertNotEqual(keys[0][-1], keys[-1][-1])
+
+    def test_integration_versions_change_source_and_rk_identity(self):
+        """Changed numerical behavior cannot reuse sources or checkpoints."""
+
+        import tempfile
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.history_store import (
+            retain_source_histories,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        raw = test_cmb._speedup_contract(
+            test_cmb._declared_scalar_hierarchy_contract()
+        )
+        raw["numerical"].update(k_sample_count=4, k_max=0.03)
+        contract = test_cmb._prepare_declared_contract(raw)
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        source_keys, checkpoint_keys = [], []
+        original_build = execution.build_declared_mode_evolution
+        compute = execution._compute_custom_cmb_spectrum_data_impl
+
+        class CheckpointSeen(BaseException):
+            pass
+
+        def capture_mode(inputs):
+            source_keys.append(inputs.source_history_cache_key(0.001))
+            return original_build(inputs)
+
+        def checkpoint(_store, key):
+            checkpoint_keys.append(key)
+            raise CheckpointSeen()
+
+        self.addCleanup(execution.cache.clear_cmb_caches)
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                retain_durable_histories(directory, identity, "cases/test"),
+                retain_source_histories(max_bytes=0),
+            ):
+                for owner in (
+                    "_FORCED_COLLISION_MIDPOINT_VERSION",
+                    "_DECLARED_TIME_FEATURE_VERSION",
+                ):
+                    with self.subTest(owner=owner):
+                        source_keys.clear()
+                        checkpoint_keys.clear()
+                        for version in ("test-v1", "test-v2"):
+                            execution.cache.clear_cmb_caches()
+                            with (
+                                mock.patch.object(execution, owner, version),
+                                mock.patch.object(
+                                    execution,
+                                    "build_declared_mode_evolution",
+                                    side_effect=capture_mode,
+                                ),
+                                mock.patch.object(
+                                    execution,
+                                    "RKCheckpoint",
+                                    side_effect=checkpoint,
+                                ),
+                                self.assertRaises(CheckpointSeen),
+                            ):
+                                compute(
+                                    contract,
+                                    (2,),
+                                    source_probe=(0.001,),
+                                    requested_spectra=("TT",),
+                                    performance_timer=execution.PhaseTimer(),
+                                )
+                        self.assertEqual(len(source_keys), 2)
+                        self.assertEqual(len(checkpoint_keys), 2)
+                        self.assertNotEqual(source_keys[0], source_keys[1])
+                        self.assertEqual(
+                            checkpoint_keys[0][0], "batched_native_rk4"
+                        )
+                        self.assertNotEqual(
+                            checkpoint_keys[0][1], checkpoint_keys[1][1]
+                        )
 
     def test_bdf_checkpoint_identity_tracks_normalized_algorithm_version(self):
         """A different normalized algorithm cannot resume old solver state."""
@@ -1585,13 +2343,29 @@ class ExecutionModuleTestCase(unittest.TestCase):
                 retain_durable_histories(directory, identity, "cases/test"),
                 retain_source_histories(max_bytes=0),
             ):
-                for version in (None, "scaled-v1", "scaled-v2"):
+                for version, schema in (
+                    (None, scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA),
+                    (
+                        "scaled-v1",
+                        scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA,
+                    ),
+                    (
+                        "scaled-v2",
+                        scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA,
+                    ),
+                    ("scaled-v1", "other-schema"),
+                ):
                     execution.cache.clear_cmb_caches()
                     with (
                         mock.patch.object(
                             scaled_arithmetic,
                             "_NORMALIZED_BDF_VERSION",
                             version,
+                        ),
+                        mock.patch.object(
+                            scaled_arithmetic,
+                            "_NORMALIZED_BDF_SCALE_SCHEMA",
+                            schema,
                         ),
                         mock.patch.object(
                             execution, "BDFCheckpoint", side_effect=checkpoint
@@ -1605,12 +2379,119 @@ class ExecutionModuleTestCase(unittest.TestCase):
                             requested_spectra=("TT",),
                             performance_timer=execution.PhaseTimer(),
                         )
-        self.assertEqual(len(checkpoint_keys), 3)
+        self.assertEqual(len(checkpoint_keys), 4)
         self.assertTrue(
             all(key[0] == "continuous_bdf" for key in checkpoint_keys)
         )
         self.assertNotEqual(checkpoint_keys[0][-1], checkpoint_keys[1][-1])
         self.assertNotEqual(checkpoint_keys[1][-1], checkpoint_keys[2][-1])
+        self.assertNotEqual(checkpoint_keys[1][-1], checkpoint_keys[3][-1])
+
+    def test_bdf_checkpoint_identity_includes_retained_scale_exponents(self):
+        """Different retained scales or initial states cannot share a key."""
+
+        import tempfile
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime import (
+            mode_evolution,
+            scaled_arithmetic,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.history_store import (
+            retain_source_histories,
+        )
+        from tests.copernican.lib.likelihoods.cmb import test_cmb
+
+        contract = test_cmb._prepare_declared_contract(
+            test_cmb._analytic_signal_contract()
+        )
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        keys = []
+
+        class CheckpointsSeen(BaseException):
+            pass
+
+        def capture(_rhs, initial, eta, **kwargs):
+            factory = kwargs["checkpoint_factory"]
+            for exponent in (-(2**15000), -(2**15000) - 1):
+                scales = scaled_arithmetic.ScaledArray(
+                    numpy.full(initial.shape, 0.5),
+                    numpy.full(initial.shape, exponent, dtype=object),
+                )
+                factory(
+                    initial, eta, scales, 1e-6, 1e-9, True, True, True, None
+                )
+            scales = scaled_arithmetic.ScaledArray(
+                numpy.ones(initial.shape),
+            )
+            for exponent in (-1200, -1201):
+                retained = scaled_arithmetic.ScaledArray(
+                    numpy.full(initial.shape, 0.5),
+                    numpy.full(initial.shape, exponent),
+                )
+                numpy.testing.assert_array_equal(retained.as_float(), 0.0)
+                factory(
+                    retained, eta, scales, 1e-6, 1e-9, True, True, True, None
+                )
+            factory(
+                numpy.zeros_like(initial),
+                eta,
+                scales,
+                1e-6,
+                1e-9,
+                True,
+                True,
+                True,
+                None,
+            )
+            for boundary in (0.25, 0.5):
+                factory(
+                    numpy.zeros_like(initial),
+                    eta,
+                    scales,
+                    1e-6,
+                    1e-9,
+                    True,
+                    True,
+                    True,
+                    numpy.array([boundary]),
+                )
+            raise CheckpointsSeen()
+
+        def checkpoint(_store, key):
+            keys.append(key)
+            return object()
+
+        self.addCleanup(execution.cache.clear_cmb_caches)
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                retain_durable_histories(directory, identity, "cases/test"),
+                retain_source_histories(max_bytes=0),
+                mock.patch.object(
+                    scaled_arithmetic, "_NORMALIZED_BDF_VERSION", "scaled-v1"
+                ),
+                mock.patch.object(
+                    mode_evolution,
+                    "_integrate_scaled_continuous_history",
+                    side_effect=capture,
+                ),
+                mock.patch.object(
+                    execution, "BDFCheckpoint", side_effect=checkpoint
+                ),
+                self.assertRaises(CheckpointsSeen),
+            ):
+                execution._compute_custom_cmb_spectrum_data_impl(
+                    contract,
+                    (20,),
+                    source_probe=(0.001,),
+                    requested_spectra=("TT",),
+                    performance_timer=execution.PhaseTimer(),
+                )
+        self.assertEqual(len(keys), 7)
+        self.assertNotEqual(keys[0][-1], keys[1][-1])
+        self.assertEqual(len({key[-1] for key in keys[2:]}), 5)
 
     def test_make_bdf_checkpoint_reuses_completed_continuous_history(self):
         """A completed BDF mode reuses its native history and sources."""

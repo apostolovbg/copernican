@@ -26,9 +26,12 @@ from ....perturbation_contract import (
     evaluate_compiled_expression,
 )
 from . import cache, scaled_arithmetic
+from .scalar_radau import ScalarRadau
+from .time_features import _DECLARED_TIME_FEATURE_VERSION
 
 _C_LIGHT_KM_S = 299_792.458
 _CACHE_PRECISION = 15
+_EVOLUTION_VALIDATION_VERSION = 1
 _BESSEL_RECURRENCE_CELL_BUDGET = 8_000_000
 _G_NEWTON_SI = 6.674_30e-11
 _MPC_M = 3.085_677_581_491_3673e22
@@ -2971,6 +2974,18 @@ def _custom_cmb_background_cache_key(
     )
 
 
+def _evolution_validation_cache_identity(contract):
+    """Separate results produced under different refinement requirements."""
+
+    controls = _resolve_declared_accuracy_controls(contract)
+    section = controls.get("adaptive_evolution")
+    if section is None:
+        section = controls.get("scalar_evolution_convergence")
+    if isinstance(section, Mapping) and section.get("enabled", True):
+        return ("evolution_validation", _EVOLUTION_VALIDATION_VERSION)
+    return None
+
+
 def _custom_cmb_spectrum_cache_key(
     contract_or_params: Mapping[str, Any],
     ells: Iterable[int],
@@ -2990,10 +3005,23 @@ def _custom_cmb_spectrum_cache_key(
                 }
             )
         )
-    request_identity = (ell_key, requested_key)
+    request_identity = (
+        ell_key,
+        requested_key,
+        ("declared_time_features", _DECLARED_TIME_FEATURE_VERSION),
+    )
+    validation_identity = _evolution_validation_cache_identity(
+        contract_or_params
+    )
+    if validation_identity is not None:
+        request_identity += (validation_identity,)
     if scaled_arithmetic._NORMALIZED_BDF_VERSION is not None:
         request_identity += (
-            ("normalized_bdf", scaled_arithmetic._NORMALIZED_BDF_VERSION),
+            (
+                "normalized_bdf",
+                scaled_arithmetic._NORMALIZED_BDF_VERSION,
+                scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA,
+            ),
         )
     return cache.RuntimeCacheIdentity(
         contract_static=_freeze_for_cache(
@@ -3060,10 +3088,23 @@ def _custom_cmb_transfer_cache_key(
                 }
             )
         )
-    request_identity = (ell_key, requested_key)
+    request_identity = (
+        ell_key,
+        requested_key,
+        ("declared_time_features", _DECLARED_TIME_FEATURE_VERSION),
+    )
+    validation_identity = _evolution_validation_cache_identity(
+        contract_or_params
+    )
+    if validation_identity is not None:
+        request_identity += (validation_identity,)
     if scaled_arithmetic._NORMALIZED_BDF_VERSION is not None:
         request_identity += (
-            ("normalized_bdf", scaled_arithmetic._NORMALIZED_BDF_VERSION),
+            (
+                "normalized_bdf",
+                scaled_arithmetic._NORMALIZED_BDF_VERSION,
+                scaled_arithmetic._NORMALIZED_BDF_SCALE_SCHEMA,
+            ),
         )
     return cache.RuntimeCacheIdentity(
         contract_static=_freeze_for_cache(
@@ -4617,7 +4658,7 @@ def _build_custom_cmb_background_impl(
                 float(a_grid[-1]),
             ),
             numpy.asarray((initial_fraction,), dtype=float),
-            method="Radau",
+            method=ScalarRadau,
             t_eval=numpy.asarray(a_grid[saha_break_index:], dtype=float),
             rtol=1.0e-6,
             atol=1.0e-9,

@@ -13,9 +13,17 @@ import numpy
 
 from copernican.lib.cmb_identity import CCMBS_ID
 
-from ..durable_history import NORMALIZED_HISTORY_SCALES
+from ..durable_history import (
+    NORMALIZED_HISTORY_SCALE_EXPONENTS,
+    NORMALIZED_HISTORY_SCALES,
+)
 from .history_store import active_source_history_store, retain_source_histories
-from .scaled_arithmetic import NormalizedHistories
+from .scaled_arithmetic import (
+    NormalizedHistories,
+    ScaledArray,
+    decode_scale_exponents,
+    encode_scale_exponents,
+)
 
 _CacheValue = TypeVar("_CacheValue")
 
@@ -493,14 +501,16 @@ def set_cmb_evolution_history(
             values = {
                 f"state:{name}": histories.normalized[name] for name in names
             }
-            scales = numpy.asarray(
-                [histories.scales[histories._indices[name]] for name in names],
-                dtype=float,
-            )
+            indices = [histories._indices[name] for name in names]
+            scales = numpy.asarray(histories.scales.mantissa)[indices]
+            exponents = numpy.asarray(histories.scales.exponent)[indices]
             products = {
                 "eta": eta,
                 **values,
                 NORMALIZED_HISTORY_SCALES: scales,
+                NORMALIZED_HISTORY_SCALE_EXPONENTS: encode_scale_exponents(
+                    exponents
+                ),
             }
         else:
             products = {
@@ -531,7 +541,13 @@ def get_cmb_evolution_history(
         names = sorted(name for name in retained if name.startswith("state:"))
         histories = {name[6:]: retained[name] for name in names}
         return retained["eta"], NormalizedHistories(
-            histories, retained[NORMALIZED_HISTORY_SCALES]
+            histories,
+            ScaledArray(
+                retained[NORMALIZED_HISTORY_SCALES],
+                decode_scale_exponents(
+                    retained[NORMALIZED_HISTORY_SCALE_EXPONENTS], len(names)
+                ),
+            ),
         )
     return retained["eta"], {
         name[6:]: values

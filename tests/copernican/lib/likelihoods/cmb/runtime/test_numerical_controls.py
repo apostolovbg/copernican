@@ -94,6 +94,67 @@ class NumericalControlsTestCase(unittest.TestCase):
             )
         )
 
+    def test_ode_failure_tightens_tolerances_without_changing_grids(self):
+        """Refine the failed integration control, not its output mesh."""
+
+        contract = {
+            "_engine_numerical_plan": {
+                "evolution_eta_sample_count": 128,
+                "ode_rtol": 1.0e-5,
+                "ode_atol": 1.0e-8,
+            },
+            "_engine_accuracy_controls": {
+                "adaptive_evolution": {"relative_tolerance": 0.005}
+            },
+        }
+        error = SimpleNamespace(
+            label="continuous integration tolerance",
+            evidence={"relative_error": 0.01},
+        )
+        changed, evidence = numerical_controls.promote_failed_resolution(
+            contract, error
+        )
+        self.assertEqual(evidence["axis"], "ode_tolerance")
+        self.assertEqual(
+            changed["_engine_numerical_plan"]["evolution_eta_sample_count"],
+            128,
+        )
+        self.assertAlmostEqual(
+            changed["_numerical_overrides"]["ode_rtol"], 1e-6
+        )
+        self.assertAlmostEqual(
+            changed["_numerical_overrides"]["ode_atol"], 1e-9
+        )
+        self.assertEqual(
+            changed["_engine_accuracy_controls"],
+            contract["_engine_accuracy_controls"],
+        )
+        budget_error = SimpleNamespace(
+            label="observable-error-budget",
+            evidence={
+                "products": {
+                    "TT": {
+                        "relative_tolerance": 0.005,
+                        "relative_error_bound": 0.007,
+                        "axis_relative_bounds": {
+                            "evolution": 0.003,
+                            "ode_tolerance": 0.004,
+                        },
+                    }
+                }
+            },
+        )
+        _, budget_record = numerical_controls.promote_failed_resolution(
+            contract, budget_error
+        )
+        self.assertEqual(budget_record["axis"], "ode_tolerance")
+        contract["_engine_numerical_plan"]["ode_rtol"] = (
+            100.0 * numpy.finfo(float).eps
+        )
+        self.assertIsNone(
+            numerical_controls.promote_failed_resolution(contract, error)
+        )
+
     def test_axis_promotion_preserves_accuracy_and_materializes_new_work(self):
         contract = {
             "_engine_numerical_plan": {

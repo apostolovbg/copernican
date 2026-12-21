@@ -14,7 +14,12 @@ from scipy.integrate import quad
 from scipy.interpolate import PchipInterpolator
 from scipy.linalg import expm
 
-from copernican.lib.likelihoods.cmb.runtime import background, cache, evolution
+from copernican.lib.likelihoods.cmb.runtime import (
+    adaptive,
+    background,
+    cache,
+    evolution,
+)
 from copernican.lib.perturbation_contract import compile_perturbation_contract
 from tests.copernican.lib.test_perturbation_contract import (
     _scalar_metadata_only_contract,
@@ -151,6 +156,104 @@ class EvolutionModuleTestCase(unittest.TestCase):
                         + left * samples[index + 1] / (right * span)
                     )
                 numpy.testing.assert_array_equal(actual[1:-1], expected)
+
+    def test_rk_records_the_next_interval_activation_at_boundaries(self):
+        """Retain the new active mask when a fast manifold switches."""
+
+        eta = numpy.arange(4.0)
+        initial = numpy.zeros((2, 1))
+        required = numpy.array([[1, 4, 1], [4, 1, 4]])
+        active = numpy.array([[True, False, True], [False, True, False]])
+        expected_masks = numpy.array(
+            [[True, False], [False, True], [True, False], [True, False]]
+        )
+        expected_history = numpy.array(
+            [[[1.0], [1.0], [2.0], [3.0]], [[0.0], [1.0], [1.0], [1.0]]]
+        )
+
+        def rhs(states, *, step_index, blend, active):
+            del step_index, blend, active
+            return numpy.zeros_like(states)
+
+        for split_ratio in (None, 1.0):
+            with self.subTest(split_interval_ratio=split_ratio):
+                seen = []
+
+                def record(states, *, step_index, blend, active):
+                    del step_index, blend
+                    seen.append(active.copy())
+                    return states + active[:, numpy.newaxis]
+
+                histories, final, _ = evolution._integrate_batched_rk4(
+                    initial,
+                    eta,
+                    required_substeps=required,
+                    active_intervals=active,
+                    rhs=rhs,
+                    record_step=record,
+                    split_interval_ratio=split_ratio,
+                )
+                numpy.testing.assert_array_equal(seen, expected_masks)
+                numpy.testing.assert_array_equal(histories, expected_history)
+                numpy.testing.assert_array_equal(
+                    final, expected_history[:, -1]
+                )
+
+    def test_projected_rk_needs_independently_spaced_reference(self):
+        """Detect cumulative drift and aliased forcing on a third grid."""
+
+        def integrate(intervals, oscillatory):
+            eta = numpy.linspace(0.0, 2.0, intervals + 1)
+
+            def rhs(states, *, step_index, blend, active):
+                del active
+                time = eta[step_index] + blend * (
+                    eta[step_index + 1] - eta[step_index]
+                )
+                derivative = (
+                    numpy.cos(160 * numpy.pi * time)
+                    if oscillatory
+                    else -2 * states[0, 0]
+                )
+                return numpy.array([[derivative, 0.0]])
+
+            def project(states, *, active, **kwargs):
+                del kwargs
+                result = states.copy()
+                result[active] = states[active].mean(axis=1)[:, None]
+                return result
+
+            histories, _, _ = evolution._integrate_batched_rk4(
+                numpy.zeros((1, 2)) if oscillatory else numpy.ones((1, 2)),
+                eta,
+                required_substeps=numpy.ones((1, intervals), dtype=int),
+                active_intervals=numpy.ones((1, intervals), dtype=bool),
+                rhs=rhs,
+                post_step=project,
+                record_step=project,
+            )
+            return eta, histories[0, :, 0]
+
+        for oscillatory in (False, True):
+            with self.subTest(oscillatory=oscillatory):
+                eta, candidate = integrate(20, oscillatory)
+                reference_eta, reference = integrate(60, oscillatory)
+                exact = (
+                    numpy.sin(160 * numpy.pi * eta) / (320 * numpy.pi)
+                    if oscillatory
+                    else numpy.exp(-eta)
+                )
+                self.assertGreater(numpy.max(abs(candidate - exact)), 0.01)
+                comparison = adaptive.estimate_history_convergence(
+                    eta,
+                    {"signal": candidate},
+                    reference_eta,
+                    {"signal": reference},
+                    relative_tolerance=0.01,
+                    absolute_tolerance=1.0e-12,
+                    relative_scale="history_amplitude",
+                )
+                self.assertFalse(comparison.converged)
 
     def test_rk_checkpoint_restores_split_history_and_work(self):
         """An interrupted split schedule resumes with identical raw work."""
@@ -766,6 +869,352 @@ class EvolutionModuleTestCase(unittest.TestCase):
         numpy.testing.assert_array_equal(actual.normalized["x"], expected["x"])
         self.assertGreater(float((actual["x"] * 1.0e300).as_float()[0]), 0.0)
 
+    def test_interpolate_normalized_histories_bounds_and_releases_storage(
+        self,
+    ):
+        """Mapped source windows preserve every spline and close on release."""
+
+        import gc as garbage_collector
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        grid = numpy.linspace(0.0, 3.0, 73) ** 1.2
+        target = numpy.concatenate(
+            (grid, numpy.linspace(grid[0], grid[-1], 181), grid[5:8])
+        )[::-1]
+        values = {
+            "oscillating": numpy.sin(4 * grid),
+            "decay": numpy.exp(-grid),
+            "zero": numpy.zeros_like(grid),
+        }
+        tiny = numpy.nextafter(0.0, 1.0)
+        histories = NormalizedHistories(values, [1.0, tiny, 0.75])
+        reference = evolution._interpolate_declared_histories(
+            grid, values, target
+        )
+        temporary_file = tempfile.TemporaryFile
+        spline_factory = evolution.CubicHermiteSpline
+        streams = []
+        sample_sizes = []
+
+        def open_stream(*args, **kwargs):
+            stream = temporary_file(*args, **kwargs)
+            streams.append(stream)
+            return stream
+
+        def bounded_spline(*args, **kwargs):
+            spline = spline_factory(*args, **kwargs)
+            columns = args[1].shape[1]
+
+            def sample(coordinates):
+                sample_sizes.append(coordinates.size * columns)
+                return spline(coordinates)
+
+            return sample
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            retain_durable_histories(
+                directory,
+                {"physical": "a" * 64, "numerical": "b" * 64},
+                "cases/interpolate",
+            ),
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(history_store, "TemporaryFile", open_stream),
+            mock.patch.object(
+                evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 512
+            ),
+            mock.patch.object(
+                evolution, "CubicHermiteSpline", side_effect=bounded_spline
+            ),
+        ):
+            actual = evolution._interpolate_declared_histories(
+                grid, histories, target
+            )
+        self.assertIsInstance(
+            history_store._mapped_history_root(actual.normalized["decay"]),
+            numpy.memmap,
+        )
+        self.assertTrue(streams and not streams[0].closed)
+        self.assertTrue(sample_sizes)
+        self.assertLessEqual(max(sample_sizes), 512)
+        for name in values:
+            numpy.testing.assert_array_equal(
+                actual.normalized[name], reference[name]
+            )
+        self.assertGreater(float((actual["decay"] * 1e300).as_float()[0]), 0)
+        last_view = actual.normalized["oscillating"]
+        del actual
+        garbage_collector.collect()
+        self.assertFalse(streams[0].closed)
+        del last_view
+        garbage_collector.collect()
+        self.assertTrue(streams[0].closed)
+
+        with (
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(history_store, "TemporaryFile", open_stream),
+            self.assertRaisesRegex(ValueError, "supported coordinates"),
+        ):
+            evolution._interpolate_declared_histories(
+                grid, histories, [grid[0], grid[-1] + 1.0]
+            )
+        self.assertTrue(streams[-1].closed)
+
+    def test_normalized_interpolation_bounds_long_native_windows(self):
+        """Bound input and target windows without changing native splines."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        grid = numpy.linspace(0.0, 3.0, 73) ** 1.2
+        target = numpy.concatenate((grid, numpy.linspace(0, grid[-1], 191)))[
+            ::-1
+        ]
+        values = {"sine": numpy.sin(grid), "cosine": numpy.cos(grid)}
+        reference = evolution._interpolate_declared_histories(
+            grid, values, target
+        )
+        sample_spline = evolution._sample_history_splines
+        sizes = []
+
+        def observe(grid, samples, target, amplitudes, **kwargs):
+            sizes.append((samples.size, target.size * samples.shape[1]))
+            return sample_spline(grid, samples, target, amplitudes, **kwargs)
+
+        with (
+            mock.patch.object(
+                evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 24
+            ),
+            mock.patch.object(
+                evolution, "_sample_history_splines", side_effect=observe
+            ),
+        ):
+            actual = evolution._interpolate_declared_histories(
+                grid, NormalizedHistories(values, [1.0, 2.0]), target
+            )
+        self.assertTrue(sizes)
+        self.assertLessEqual(max(size for size, _ in sizes), 24)
+        self.assertLessEqual(max(size for _, size in sizes), 24)
+        for name in values:
+            numpy.testing.assert_array_equal(
+                actual.normalized[name], reference[name]
+            )
+
+        invalid_grid = numpy.concatenate(
+            ([0.0, 1e-320], numpy.arange(1.0, 21.0))
+        )
+        invalid = numpy.ones_like(invalid_grid)
+        invalid[0] = 0.0
+        with (
+            mock.patch.object(
+                evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 8
+            ),
+            numpy.errstate(over="ignore", invalid="ignore"),
+            self.assertRaises(ValueError),
+        ):
+            evolution._interpolate_declared_histories(
+                invalid_grid,
+                NormalizedHistories({"invalid": invalid}, [1.0]),
+                [invalid_grid[-1]],
+            )
+
+    def test_select_normalized_histories_keeps_exact_rows_and_cleanup(self):
+        """Indexed source windows have one owned, temporary backing store."""
+
+        import gc as garbage_collector
+
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+        )
+
+        values = {"x": numpy.arange(9.0), "y": numpy.arange(9.0) ** 2}
+        histories = NormalizedHistories(values, [1.0, 2.0])
+        indices = numpy.array([8, 0, 3, 3, -1, 1])
+        temporary_file = tempfile.TemporaryFile
+        streams = []
+
+        def open_stream(*args, **kwargs):
+            stream = temporary_file(*args, **kwargs)
+            streams.append(stream)
+            return stream
+
+        with (
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(history_store, "TemporaryFile", open_stream),
+            mock.patch.object(
+                evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 2
+            ),
+        ):
+            actual = evolution._select_normalized_histories(histories, indices)
+            self.assertIsInstance(
+                history_store._mapped_history_root(actual.normalized["x"]),
+                numpy.memmap,
+            )
+            for name in values:
+                numpy.testing.assert_array_equal(
+                    actual.normalized[name], values[name][indices]
+                )
+            with self.assertRaises(IndexError):
+                evolution._select_normalized_histories(histories, [0, 9])
+            self.assertTrue(streams[-1].closed)
+        del actual
+        garbage_collector.collect()
+        self.assertTrue(streams[0].closed)
+
+    def test_interpolate_raw_histories_bounds_and_releases_storage(self):
+        """Raw source rows retain the exact spline and release their map."""
+
+        import gc as garbage_collector
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+
+        grid = numpy.linspace(0.0, 3.0, 73) ** 1.2
+        target = numpy.concatenate(
+            (grid, numpy.linspace(0.0, grid[-1], 181), grid[5:8])
+        )[::-1]
+        rows = numpy.stack(
+            (numpy.sin(4 * grid), numpy.exp(-grid), numpy.zeros_like(grid)),
+            axis=1,
+        )
+        histories = {
+            name: rows[:, index]
+            for index, name in enumerate(("oscillating", "decay", "zero"))
+        }
+        reference = evolution._interpolate_declared_histories(
+            grid, histories, target
+        )
+        temporary_file = tempfile.TemporaryFile
+        streams = []
+
+        def open_stream(*args, **kwargs):
+            stream = temporary_file(*args, **kwargs)
+            streams.append(stream)
+            return stream
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            retain_durable_histories(
+                directory,
+                {"physical": "a" * 64, "numerical": "b" * 64},
+                "cases/interpolate",
+            ),
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(history_store, "TemporaryFile", open_stream),
+            mock.patch.object(
+                evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 48
+            ),
+        ):
+            for native_options in (
+                {},
+                {"native_rows": rows, "native_columns": (0, 1, 2)},
+            ):
+                with self.subTest(native=bool(native_options)):
+                    actual = evolution._interpolate_declared_histories(
+                        grid, histories, target, **native_options
+                    )
+                    self.assertIsInstance(
+                        history_store._mapped_history_root(actual["decay"]),
+                        numpy.memmap,
+                    )
+                    self.assertFalse(streams[-1].closed)
+                    for name in histories:
+                        numpy.testing.assert_array_equal(
+                            actual[name], reference[name]
+                        )
+                    old_native = float(rows[0, 0])
+                    actual["oscillating"][0] += 1.0
+                    self.assertEqual(rows[0, 0], old_native)
+                    last_view = actual["decay"]
+                    del actual
+                    garbage_collector.collect()
+                    self.assertFalse(streams[-1].closed)
+                    del last_view
+                    garbage_collector.collect()
+                    self.assertTrue(streams[-1].closed)
+            invalid = dict(histories)
+            invalid["decay"] = histories["decay"].copy()
+            invalid["decay"][-1] = numpy.nan
+            with self.assertRaisesRegex(ValueError, "finite matching vectors"):
+                evolution._interpolate_declared_histories(
+                    grid, invalid, target[:1]
+                )
+            self.assertTrue(streams[-1].closed)
+
+    def test_copy_raw_source_histories_is_independent_and_released(self):
+        """Sink copies and indexed windows must not alias their inputs."""
+
+        import gc as garbage_collector
+
+        from copernican.lib.likelihoods.cmb.runtime import history_store
+
+        histories = {"x": numpy.arange(9.0), "y": numpy.arange(9.0) ** 2}
+        original = {name: values.copy() for name, values in histories.items()}
+        indices = numpy.array([8, 0, 3, 3, -1, 1])
+        temporary_file = tempfile.TemporaryFile
+        streams = []
+
+        def open_stream(*args, **kwargs):
+            stream = temporary_file(*args, **kwargs)
+            streams.append(stream)
+            return stream
+
+        with (
+            mock.patch.object(history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1),
+            mock.patch.object(history_store, "TemporaryFile", open_stream),
+            mock.patch.object(
+                evolution, "_HISTORY_INTERPOLATION_CELL_BUDGET", 2
+            ),
+        ):
+            copied = evolution._copy_declared_source_histories(histories)
+            selected = evolution._copy_declared_source_histories(
+                histories, indices=indices
+            )
+            for name in histories:
+                self.assertIsInstance(
+                    history_store._mapped_history_root(copied[name]),
+                    numpy.memmap,
+                )
+                numpy.testing.assert_array_equal(copied[name], original[name])
+                numpy.testing.assert_array_equal(
+                    selected[name], original[name][indices]
+                )
+            histories["x"][0] = -12.0
+            selected["y"][0] = -10.0
+            self.assertEqual(copied["x"][0], original["x"][0])
+            self.assertEqual(copied["y"][-1], original["y"][-1])
+            with self.assertRaises(IndexError):
+                evolution._copy_declared_source_histories(histories, [0, 9])
+            self.assertTrue(streams[-1].closed)
+        del copied, selected
+        garbage_collector.collect()
+        self.assertTrue(all(stream.closed for stream in streams))
+
+        heterogeneous = {"x": numpy.arange(5.0), "matrix": numpy.ones((5, 2))}
+        with mock.patch.object(
+            history_store, "NATIVE_HISTORY_MEMORY_CELLS", 1
+        ):
+            copied = evolution._copy_declared_source_histories(heterogeneous)
+            selected = evolution._copy_declared_source_histories(
+                heterogeneous, [4, 0]
+            )
+        for name, values in heterogeneous.items():
+            numpy.testing.assert_array_equal(copied[name], values)
+            numpy.testing.assert_array_equal(selected[name], values[[4, 0]])
+            self.assertFalse(numpy.shares_memory(copied[name], values))
+            self.assertFalse(numpy.shares_memory(selected[name], values))
+
     def test_resolve_scaled_graph_context_retains_derivative_and_source(self):
         """Resolve an amplified subnormal history and its derivative."""
 
@@ -801,6 +1250,135 @@ class EvolutionModuleTestCase(unittest.TestCase):
         numpy.testing.assert_allclose(
             result["source"].as_float(), tiny * 1e300, rtol=1e-14, atol=0.0
         )
+
+    def test_bounded_raw_graph_recomputes_fanout_and_derivatives(self):
+        """Evicted raw graph rows must match eager values and derivatives."""
+
+        grid = numpy.linspace(0.0, 1.0, 128)
+        names = [f"value_{index}" for index in range(16)]
+        values = tuple(
+            SimpleNamespace(
+                output_name=name,
+                dependencies=("seed",),
+                compiled_expression=SimpleNamespace(
+                    expression=f"seed*{index + 1}"
+                ),
+            )
+            for index, name in enumerate(names)
+        )
+        values += (
+            SimpleNamespace(
+                output_name="total",
+                dependencies=tuple(names),
+                compiled_expression=SimpleNamespace(
+                    expression="+".join(names)
+                ),
+            ),
+            SimpleNamespace(
+                output_name="clock",
+                dependencies=("eta",),
+                compiled_expression=SimpleNamespace(expression="2*eta+1"),
+            ),
+        )
+        derivatives = (
+            SimpleNamespace(
+                output_name="seed_clock",
+                variable="seed",
+                slot_name="seed",
+                wrt="clock",
+                order=1,
+            ),
+        )
+        plan = SimpleNamespace(
+            value_steps=values,
+            derivative_steps=derivatives,
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        base = {"seed": grid * grid, "eta": grid}
+        eager = evolution._resolve_declared_graph_context(
+            dict(base), None, eta_grid=grid, execution_plan=plan
+        )
+        bounded = evolution._BoundedRawGraphContext(
+            base, plan, grid, cache_bytes=2048
+        )
+        evolution._resolve_declared_graph_context(
+            bounded, None, eta_grid=grid, execution_plan=plan
+        )
+        self.assertEqual(set(bounded), set(eager))
+        for name in eager:
+            numpy.testing.assert_array_equal(bounded[name], eager[name])
+        self.assertLessEqual(bounded.cached_bytes, 2048)
+
+    def test_bounded_raw_graph_recomputes_deep_chain(self):
+        """An evicted dependency chain does not use Python recursion."""
+
+        grid = numpy.array([0.0, 1.0])
+        steps = []
+        previous = "seed"
+        for index in range(1100):
+            name = f"value_{index}"
+            steps.append(
+                SimpleNamespace(
+                    output_name=name,
+                    dependencies=(previous,),
+                    compiled_expression=SimpleNamespace(
+                        expression=f"{previous}+1"
+                    ),
+                )
+            )
+            previous = name
+        plan = SimpleNamespace(
+            value_steps=tuple(steps),
+            derivative_steps=(),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        context = evolution._BoundedRawGraphContext(
+            {"seed": 1.0}, plan, grid, cache_bytes=0
+        )
+        for step in steps:
+            context.bind_graph_step(step, 0.0, derivative=False)
+        self.assertEqual(context[previous], 1101.0)
+        self.assertEqual(context.cached_bytes, 0)
+
+    def test_bounded_raw_overlay_keeps_eager_graph_values(self):
+        """A source override must not rewrite earlier derived graph rows."""
+
+        grid = numpy.array([0.0, 0.5, 1.0])
+        steps = tuple(
+            SimpleNamespace(
+                output_name=name,
+                dependencies=(dependency,),
+                compiled_expression=SimpleNamespace(expression=expression),
+            )
+            for name, dependency, expression in (
+                ("x", "seed", "seed*2"),
+                ("y", "x", "x+1"),
+            )
+        )
+        plan = SimpleNamespace(
+            value_steps=steps,
+            derivative_steps=(),
+            runtime_spec=SimpleNamespace(evolution_variable="eta"),
+        )
+        inner = evolution._BoundedRawGraphContext(
+            {"seed": grid}, plan, grid, cache_bytes=0
+        )
+        evolution._resolve_declared_graph_context(
+            inner, None, eta_grid=grid, execution_plan=plan
+        )
+        overlay = evolution._BoundedRawGraphContext(
+            inner, plan, grid, cache_bytes=0
+        )
+        overlay["x"] = numpy.full_like(grid, 99.0)
+        evolution._resolve_declared_graph_context(
+            overlay,
+            None,
+            allow_partial=True,
+            eta_grid=grid,
+            execution_plan=plan,
+        )
+        numpy.testing.assert_array_equal(overlay["x"], 99.0)
+        numpy.testing.assert_array_equal(overlay["y"], grid * 2 + 1)
 
     def test_bounded_scaled_graph_recomputes_evicted_fanout(self):
         """Keep a high-fan-out graph within its retained-memory budget."""
@@ -1469,6 +2047,348 @@ class EvolutionModuleTestCase(unittest.TestCase):
             evolution._split_collision_phase_scale(
                 0.02, 0.01, numpy.inf, False
             )
+
+    def test_collision_midpoint_preserves_same_schedule_features(self):
+        """An oscillatory drive missed by coarse probes remains resolved."""
+
+        rate = 10.0
+        count = 128
+        state = numpy.zeros(1)
+
+        def rhs(epoch, values):
+            return numpy.asarray((numpy.sin(60 * numpy.pi * epoch) ** 2,))
+
+        def operator(epoch):
+            return numpy.asarray(((-rate,),)), numpy.empty(0)
+
+        for index in range(count):
+            state = evolution._forced_collision_midpoint_step(
+                state,
+                dt=1.0 / count,
+                left=index / count,
+                right=(index + 1) / count,
+                target_indices=numpy.asarray((0,)),
+                damping_indices=numpy.asarray((), dtype=int),
+                rhs=rhs,
+                operator=operator,
+            )
+        expected = quad(
+            lambda epoch: numpy.exp(-rate * (1 - epoch))
+            * numpy.sin(60 * numpy.pi * epoch) ** 2,
+            0.0,
+            1.0,
+            epsabs=1e-12,
+        )[0]
+        self.assertLess(abs(float(state[0]) - expected) / expected, 0.001)
+
+    def test_collision_midpoint_revalidates_mutated_indices(self):
+        """Reusing an index plan must not accept changed invalid indices."""
+
+        targets = numpy.asarray((0,))
+        damping = numpy.asarray((1,))
+        options = {
+            "dt": 0.1,
+            "left": 0.0,
+            "right": 1.0,
+            "target_indices": targets,
+            "damping_indices": damping,
+            "rhs": lambda blend, values: numpy.zeros_like(values),
+            "operator": lambda blend: (
+                numpy.asarray(((-1.0,),)),
+                numpy.asarray((-1.0,)),
+            ),
+        }
+        state = numpy.asarray((1.0, 0.5))
+        midpoint_indices = evolution._collision_midpoint_indices_valid
+        midpoint_indices.cache_clear()
+        first = evolution._forced_collision_midpoint_step(state, **options)
+        second = evolution._forced_collision_midpoint_step(state, **options)
+        numpy.testing.assert_array_equal(first, second)
+        self.assertEqual(
+            evolution._collision_midpoint_indices_valid.cache_info().misses, 1
+        )
+        self.assertEqual(midpoint_indices.cache_info().hits, 1)
+        targets[0] = 1
+        with self.assertRaisesRegex(ValueError, "indices or interval"):
+            evolution._forced_collision_midpoint_step(state, **options)
+        targets[0] = -1
+        with self.assertRaisesRegex(ValueError, "indices or interval"):
+            evolution._forced_collision_midpoint_step(state, **options)
+        targets[0] = 2
+        with self.assertRaisesRegex(ValueError, "indices or interval"):
+            evolution._forced_collision_midpoint_step(state, **options)
+        targets[0] = 0
+        with self.assertRaisesRegex(ValueError, "indices or interval"):
+            evolution._forced_collision_midpoint_step(state[:1], **options)
+        options["target_indices"] = numpy.asarray((0, 0))
+        with self.assertRaisesRegex(ValueError, "indices or interval"):
+            evolution._forced_collision_midpoint_step(state, **options)
+        options["target_indices"] = targets
+        options["damping_indices"] = numpy.asarray((1, 1))
+        with self.assertRaisesRegex(ValueError, "indices or interval"):
+            evolution._forced_collision_midpoint_step(state, **options)
+        options["target_indices"] = numpy.arange(2050)
+        options["damping_indices"] = numpy.asarray((2050,))
+        size_before = midpoint_indices.cache_info().currsize
+        with self.assertRaisesRegex(ValueError, "indices or interval"):
+            evolution._forced_collision_midpoint_step(
+                numpy.zeros(2050), **options
+            )
+        self.assertEqual(midpoint_indices.cache_info().currsize, size_before)
+
+    def test_collision_midpoint_refines_time_varying_coupled_block(self):
+        """Compare changing forcing with independent stiff integration."""
+
+        from scipy.integrate import solve_ivp
+
+        targets = numpy.asarray((0, 1))
+        damping = numpy.asarray((2,))
+        initial = numpy.asarray((0.7, 0.1, 0.2, 0.3))
+
+        def operator(epoch):
+            factor = 1.0 + 0.4 * numpy.sin(epoch)
+            return (
+                1000.0 * factor * numpy.asarray(((-1.0, 1.0), (0.05, -0.05))),
+                numpy.asarray((-20.0 * factor,)),
+            )
+
+        def forcing(epoch, state):
+            return numpy.asarray(
+                (
+                    0.1 * state[1] + numpy.cos(epoch),
+                    -0.2 * state[0] + numpy.sin(epoch),
+                    0.5 * state[1],
+                    state[2] - 0.3 * state[3],
+                )
+            )
+
+        def full_rhs(epoch, state):
+            block, diagonal = operator(epoch)
+            derivative = forcing(epoch, state)
+            derivative[targets] += block @ state[targets]
+            derivative[damping] += diagonal * state[damping]
+            return derivative
+
+        reference = solve_ivp(
+            full_rhs,
+            (0.0, 1.0),
+            initial,
+            method="Radau",
+            rtol=1e-11,
+            atol=1e-13,
+        )
+        self.assertTrue(reference.success)
+        errors = []
+        for count in (80, 160, 320):
+            state = initial.copy()
+            for index in range(count):
+                state = evolution._forced_collision_midpoint_step(
+                    state,
+                    dt=1.0 / count,
+                    left=index / count,
+                    right=(index + 1) / count,
+                    target_indices=targets,
+                    damping_indices=damping,
+                    rhs=forcing,
+                    operator=operator,
+                )
+            errors.append(
+                float(numpy.max(numpy.abs(state - reference.y[:, -1])))
+            )
+        self.assertGreater(errors[0], errors[1])
+        self.assertGreater(errors[1], errors[2])
+        self.assertLess(errors[-1], 1e-4)
+
+    def test_collision_matrix_phi_matches_singular_and_nonnormal_blocks(self):
+        """Keep singular, repeated and nonnormal matrix functions accurate."""
+
+        matrices = (
+            numpy.asarray(((0.0, 2.0), (0.0, 0.0))),
+            numpy.asarray(((-100.0, 100.0), (5.0, -5.0))),
+            numpy.asarray(((-1.0, -2.0), (2.0, -1.0))),
+            numpy.asarray(((-1.0, 1e-12), (0.0, -1.0 - 1e-12))),
+        )
+        for matrix in matrices:
+            augmented = numpy.zeros((4, 4))
+            augmented[:2, :2] = matrix
+            augmented[:2, 2:] = numpy.eye(2)
+            expected = expm(augmented)
+            exponential, phi = evolution._matrix_exponential_phi_one(matrix)
+            numpy.testing.assert_allclose(
+                exponential, expected[:2, :2], rtol=1e-12, atol=1e-14
+            )
+            numpy.testing.assert_allclose(
+                phi, expected[:2, 2:], rtol=1e-12, atol=1e-14
+            )
+        with self.assertRaises(ValueError):
+            evolution._matrix_exponential_phi_one(numpy.ones((2, 3)))
+        blocks = numpy.zeros((4, 4))
+        blocks[:2, :2], blocks[2:, 2:] = matrices[1], matrices[2]
+        augmented = numpy.zeros((8, 8))
+        augmented[:4, :4], augmented[:4, 4:] = blocks, numpy.eye(4)
+        expected = expm(augmented)
+        exponential, phi = evolution._matrix_exponential_phi_one(blocks)
+        numpy.testing.assert_allclose(
+            exponential, expected[:4, :4], rtol=1e-12, atol=1e-14
+        )
+        numpy.testing.assert_allclose(
+            phi, expected[:4, 4:], rtol=1e-12, atol=1e-14
+        )
+
+    def test_collision_midpoint_coefficients_sample_both_stages(self):
+        """Use left and midpoint collision values for time-varying blocks."""
+
+        coefficients = []
+
+        def operator(blend):
+            coefficients.append(blend)
+            return numpy.array([[-2.0 - blend]]), numpy.empty(0)
+
+        result = evolution._forced_collision_midpoint_step(
+            numpy.array([1.0]),
+            dt=0.1,
+            left=0.25,
+            right=0.75,
+            target_indices=numpy.array([0]),
+            damping_indices=numpy.array([], dtype=int),
+            rhs=lambda blend, state: numpy.zeros_like(state),
+            operator=operator,
+        )
+        self.assertEqual(coefficients, [0.5, 0.25])
+        self.assertTrue(numpy.isfinite(result[0]))
+        _, scalar_phi = evolution._matrix_exponential_phi_one(
+            numpy.array([[0.0]])
+        )
+        self.assertEqual(scalar_phi[0, 0], 1.0)
+
+    def test_collision_midpoint_keeps_schedule_and_fallback_work(self):
+        """Use the ordinary split where a candidate is not eligible."""
+
+        seen = []
+        progress = []
+        rate = 10.0
+
+        def rhs(states, **unused):
+            return numpy.ones_like(states)
+
+        def damp(states, *, dt, **unused):
+            return states * numpy.exp(-rate * dt)
+
+        def midpoint(states, *, step_index, left, right, dt, active):
+            seen.append(bool(active[0]))
+            if active[0]:
+                return None, 0
+            result = evolution._forced_collision_midpoint_step(
+                states[0],
+                dt=dt,
+                left=left,
+                right=right,
+                target_indices=numpy.asarray((0,)),
+                damping_indices=numpy.asarray((), dtype=int),
+                rhs=lambda blend, values: numpy.ones_like(values),
+                operator=lambda blend: (
+                    numpy.asarray(((-rate,),)),
+                    numpy.empty(0),
+                ),
+            )
+            return result[numpy.newaxis, :], 2
+
+        histories, _, stats = evolution._integrate_batched_rk4(
+            numpy.zeros((1, 1)),
+            numpy.asarray((0.0, 0.1, 0.2)),
+            required_substeps=4,
+            active_intervals=numpy.asarray(((False, True),)),
+            rhs=rhs,
+            pre_step=damp,
+            post_step=damp,
+            collision_midpoint=midpoint,
+            progress=lambda completed, total, **unused: progress.append(
+                (completed, total)
+            ),
+        )
+        self.assertEqual(seen, [False] * 4 + [True] * 4)
+        self.assertEqual(stats.substep_count, 8)
+        self.assertEqual(stats.rk_stage_count, 24)
+        self.assertEqual(progress[-1], (8, 8))
+        self.assertAlmostEqual(histories[0, 1, 0], (1 - numpy.exp(-1)) / 10)
+
+    def test_collision_midpoint_checkpoint_resumes_identically(self):
+        """Resume mixed midpoint and split intervals without changing work."""
+
+        import tempfile
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            DurableHistories,
+            RKCheckpoint,
+        )
+
+        eta = numpy.linspace(0.0, 0.6, 7)
+        initial = numpy.array([[0.2]])
+        active = numpy.array([[False, True, False, True, False, True]])
+
+        def rhs(states, *, step_index, blend, active):
+            del active
+            return numpy.full_like(states, 1.0 + eta[step_index] + 0.1 * blend)
+
+        def damp(states, *, dt, **unused):
+            return states * numpy.exp(-10.0 * dt)
+
+        def midpoint(states, *, step_index, left, right, dt, active):
+            if active[0]:
+                return None, 0
+            result = evolution._forced_collision_midpoint_step(
+                states[0],
+                dt=dt,
+                left=left,
+                right=right,
+                target_indices=numpy.array([0]),
+                damping_indices=numpy.array([], dtype=int),
+                rhs=lambda blend, values: numpy.full_like(
+                    values, 1.0 + eta[step_index] + 0.1 * blend
+                ),
+                operator=lambda blend: (
+                    numpy.array([[-10.0]]),
+                    numpy.empty(0),
+                ),
+            )
+            return result[numpy.newaxis, :], 2
+
+        options = {
+            "required_substeps": 4,
+            "active_intervals": active,
+            "rhs": rhs,
+            "pre_step": damp,
+            "post_step": damp,
+            "collision_midpoint": midpoint,
+        }
+        expected = evolution._integrate_batched_rk4(initial, eta, **options)
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        with tempfile.TemporaryDirectory() as directory:
+            durable = DurableHistories(directory, identity, "cases/first")
+            first = RKCheckpoint(durable, ("midpoint",), interval_seconds=0)
+            record = first.record
+
+            def interrupt(histories, interval, stats):
+                record(histories, interval, stats)
+                if interval == 3:
+                    raise InterruptedError("midpoint checkpoint saved")
+
+            first.record = interrupt
+            with self.assertRaisesRegex(InterruptedError, "checkpoint saved"):
+                evolution._integrate_batched_rk4(
+                    initial, eta, checkpoint=first, **options
+                )
+            resumed = RKCheckpoint(
+                DurableHistories(directory, identity, "cases/resume"),
+                ("midpoint",),
+                interval_seconds=0,
+            )
+            actual = evolution._integrate_batched_rk4(
+                initial, eta, checkpoint=resumed, **options
+            )
+        numpy.testing.assert_array_equal(actual[0], expected[0])
+        numpy.testing.assert_array_equal(actual[1], expected[1])
+        self.assertEqual(actual[2], expected[2])
 
     def test_progress_uses_actual_rounded_schedule_and_preserves_states(self):
         """Nonuniform interval costs are counted once for each mode row."""

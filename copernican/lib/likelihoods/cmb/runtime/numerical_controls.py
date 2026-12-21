@@ -14,7 +14,10 @@ from .background import (
     _resolve_custom_cmb_numerics,
     _resolve_declared_accuracy_controls,
 )
-from .convergence import RUNTIME_WORK_LIMIT_NAMES
+from .convergence import (
+    RUNTIME_WORK_LIMIT_NAMES,
+    tighter_continuous_tolerances,
+)
 
 _EVOLUTION_WORK_CELL_BUDGET = 16_000_000
 _WORK_ESTIMATE_VERSION = 1
@@ -145,6 +148,7 @@ def promote_failed_resolution(
 
     labels = {
         "scalar evolution history": "evolution",
+        "continuous integration tolerance": "ode_tolerance",
         "source-history": "source",
         "line-of-sight projection": "projection",
         "transfer k-grid": "k",
@@ -215,6 +219,13 @@ def promote_failed_resolution(
         }
     if axis is None:
         return None
+    if axis == "ode_tolerance":
+        current = _resolve_custom_cmb_numerics(contract)
+        if (
+            tighter_continuous_tolerances(current.ode_rtol, current.ode_atol)
+            is None
+        ):
+            return None
     evidence["failure_label"] = error.label
     return refine_numerical_axis(contract, axis, evidence=evidence)
 
@@ -228,7 +239,17 @@ def refine_numerical_axis(contract, axis, *, evidence=None):
     overrides = dict(updated.get("_numerical_overrides", {}))
     controls = dict(_resolve_declared_accuracy_controls(updated))
     actual = _resolve_custom_cmb_numerics(updated)
-    if axis == "hierarchy_depth":
+    if axis == "ode_tolerance":
+        refined = tighter_continuous_tolerances(
+            actual.ode_rtol, actual.ode_atol
+        )
+        if refined is None:
+            raise ValueError("Continuous tolerances cannot be refined")
+        for name, value in zip(("ode_rtol", "ode_atol"), refined, strict=True):
+            evidence["previous_" + name] = float(getattr(actual, name))
+            evidence["next_" + name] = value
+            plan[name] = overrides[name] = value
+    elif axis == "hierarchy_depth":
         for name in (
             "photon_hierarchy_l_max",
             "photon_polarization_hierarchy_l_max",

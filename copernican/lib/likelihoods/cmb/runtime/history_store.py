@@ -21,6 +21,7 @@ from zipfile import BadZipFile, ZipFile
 import numpy
 
 from ..durable_history import (
+    NORMALIZED_HISTORY_SCALE_EXPONENTS,
     NORMALIZED_HISTORY_SCALES,
     _validate_history_vectors,
     active_durable_products,
@@ -165,9 +166,10 @@ def with_native_history_storage(function):
 def allocate_native_history(shape: tuple[int, ...]) -> numpy.ndarray:
     """Store every native state, mapping large histories instead of splitting.
 
-    Only the saved trajectory is file backed. Live RK states, equations,
-    stages, substeps and boundary/collision callbacks are unchanged. The
-    operating system's file cache is separate from this ndarray budget.
+    Only the saved trajectory is file backed. Live RK and BDF states,
+    equations, stages, substeps and boundary/collision callbacks are
+    unchanged. The operating system's file cache is separate from this
+    ndarray budget.
     """
 
     resources = _NATIVE_HISTORY_RESOURCES.get()
@@ -183,18 +185,19 @@ def allocate_native_history(shape: tuple[int, ...]) -> numpy.ndarray:
     return history
 
 
-def transfer_native_history_row(history):
+def transfer_native_history_row(history, *, allow_durable=False):
     """Transfer a completed singleton mapping to its returned state views.
 
     The mapping and its temporary file then live as long as those views.
     Durable retention and mirrored or shared batch allocations keep their
-    existing ownership and copying behavior.
+    existing ownership and copying behavior unless a separate BDF history
+    explicitly needs its mapping after the integration scope ends.
     """
 
     resources = _NATIVE_HISTORY_RESOURCES.get()
     if (
         resources is None
-        or active_durable_products() is not None
+        or (active_durable_products() is not None and not allow_durable)
         or not isinstance(history, numpy.memmap)
         or history.ndim != 3
         or history.shape[0] != 1
@@ -636,7 +639,10 @@ class RequestSourceHistoryStore:
             if durable is not None and size > self.max_bytes
             else None
         )
-        if NORMALIZED_HISTORY_SCALES in views:
+        if (
+            NORMALIZED_HISTORY_SCALES in views
+            or NORMALIZED_HISTORY_SCALE_EXPONENTS in views
+        ):
             _validate_history_vectors(key, views)
         else:
             if not _finite_source_histories(views, mirror=mirror):

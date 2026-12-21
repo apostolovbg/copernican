@@ -50,6 +50,32 @@ RUNTIME_WORK_LIMIT_NAMES = (
     "maximum_total_work_units",
 )
 
+
+def tighter_continuous_tolerances(
+    rtol: float, atol: float
+) -> tuple[float, float] | None:
+    """Return distinguishably tighter BDF controls, or no usable pair.
+
+    SciPy clamps relative tolerances below 100 machine epsilons. A clipped
+    or underflowed control cannot constitute an independent refinement.
+    """
+
+    rtol, atol = float(rtol), float(atol)
+    if not numpy.isfinite(rtol) or not numpy.isfinite(atol):
+        raise ValueError("Continuous tolerances must be finite and positive")
+    if rtol <= 0.0 or atol <= 0.0:
+        raise ValueError("Continuous tolerances must be finite and positive")
+    refined_rtol, refined_atol = rtol * 0.1, atol * 0.1
+    if (
+        refined_rtol < 100.0 * numpy.finfo(float).eps
+        or refined_atol <= 0.0
+        or refined_rtol >= rtol
+        or refined_atol >= atol
+    ):
+        return None
+    return refined_rtol, refined_atol
+
+
 _NUMERICAL_DEFAULTS = {
     "ell_min": 2,
     "ell_max": 2500,

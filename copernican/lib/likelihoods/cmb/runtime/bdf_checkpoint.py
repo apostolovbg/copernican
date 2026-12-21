@@ -19,7 +19,50 @@ from scipy.integrate._ivp.bdf import (
 )
 from scipy.sparse import csc_matrix, issparse
 
-from .history_store import allocate_native_history
+from .history_store import allocate_native_history, transfer_native_history_row
+
+_BDF_DENSE_SAMPLE_CELLS = 1_000_000
+
+
+class _InitializedBDF(BDF):
+    """Initialize SciPy's inactive difference workspace before stepping."""
+
+    def __init__(self, *args, feature_boundaries=None, **kwargs):
+        """Keep the initial state and its first difference unchanged."""
+
+        super().__init__(*args, **kwargs)
+        # SciPy reads an unused difference row during its first accepted step.
+        self.D[2:] = 0.0
+        self.feature_boundaries = numpy.asarray(
+            () if feature_boundaries is None else feature_boundaries,
+            dtype=float,
+        )
+        if (
+            (self.feature_boundaries.size and self.direction != 1)
+            or self.feature_boundaries.ndim != 1
+            or not numpy.all(numpy.isfinite(self.feature_boundaries))
+            or numpy.any(numpy.diff(self.feature_boundaries) <= 0)
+            or numpy.any(self.feature_boundaries < self.t)
+            or numpy.any(self.feature_boundaries > self.t_bound)
+        ):
+            raise ValueError("BDF feature boundaries must be ordered in range")
+
+    def _step_impl(self):
+        """Prevent an adaptive step from skipping a resolved time feature."""
+
+        index = numpy.searchsorted(
+            self.feature_boundaries, self.t, side="right"
+        )
+        original_max_step = self.max_step
+        if index < self.feature_boundaries.size:
+            self.max_step = min(
+                original_max_step,
+                float(self.feature_boundaries[index] - self.t),
+            )
+        try:
+            return super()._step_impl()
+        finally:
+            self.max_step = original_max_step
 
 
 @lru_cache(maxsize=1)
@@ -30,6 +73,8 @@ def bdf_implementation_identity():
         raise ValueError("BDF checkpoints require the pinned SciPy version")
     functions = (
         BDF.__init__,
+        _InitializedBDF.__init__,
+        _InitializedBDF._step_impl,
         BDF._validate_jac,
         BDF._step_impl,
         BDF._dense_output_impl,
@@ -238,11 +283,13 @@ def integrate_bdf_checkpointed(
     rtol: float,
     atol: float,
     checkpoint: Any,
-    rhs_calls: Callable[[], int],
-    restore_rhs_calls: Callable[[int], None],
+    rhs_calls: Callable[[], int] | None,
+    restore_rhs_calls: Callable[[int], None] | None,
     initial_rhs_calls: int,
+    retain_native_history: bool = False,
+    feature_boundaries=None,
 ) -> numpy.ndarray:
-    """Continue pinned BDF steps and the same dense-output sampling."""
+    """Sample pinned BDF steps and optionally retain a checkpoint or map."""
 
     bdf_implementation_identity()
     eta = numpy.asarray(eta, dtype=float)
@@ -256,9 +303,14 @@ def integrate_bdf_checkpointed(
         or not numpy.all(numpy.isfinite(initial))
     ):
         raise ValueError("BDF checkpoint requires a finite increasing grid")
-    storage = allocate_native_history((1, eta.size, initial.size))
-    history = storage[0].T
-    solver = BDF(
+    shape = (
+        (1, initial.size, eta.size)
+        if retain_native_history
+        else (1, eta.size, initial.size)
+    )
+    storage = allocate_native_history(shape)
+    history = storage[0] if retain_native_history else storage[0].T
+    solver = _InitializedBDF(
         rhs,
         float(eta[0]),
         initial,
@@ -266,6 +318,7 @@ def integrate_bdf_checkpointed(
         jac=jacobian,
         rtol=float(rtol),
         atol=float(atol),
+        feature_boundaries=feature_boundaries,
     )
     original_lu = solver.lu
     last_factor_matrix = [None]
@@ -278,7 +331,7 @@ def integrate_bdf_checkpointed(
 
     solver.lu = traced_lu
     sparse_jacobian = issparse(solver.J)
-    state = checkpoint.restore(history)
+    state = checkpoint.restore(history) if checkpoint is not None else None
     accepted_steps = 0
     evaluated = 0
     if state is not None:
@@ -312,6 +365,7 @@ def integrate_bdf_checkpointed(
         accepted_steps = int(state["accepted_steps"])
         evaluated = int(state["evaluated"])
         restore_rhs_calls(initial_rhs_calls + int(state["scalar_rhs_calls"]))
+        checkpoint.confirm_restore()
     while solver.status == "running":
         message = solver.step()
         if solver.status == "failed":
@@ -321,11 +375,21 @@ def integrate_bdf_checkpointed(
         accepted_steps += 1
         end = int(numpy.searchsorted(eta, solver.t, side="right"))
         if end > evaluated:
-            history[:, evaluated:end] = solver.dense_output()(
-                eta[evaluated:end]
+            dense_output = solver.dense_output()
+            batch = (
+                max(1, _BDF_DENSE_SAMPLE_CELLS // max(1, initial.size))
+                if retain_native_history
+                else end - evaluated
             )
+            for start in range(evaluated, end, batch):
+                stop = min(start + batch, end)
+                history[:, start:stop] = dense_output(eta[start:stop])
             evaluated = end
-        if solver.status == "running" and checkpoint.due():
+        if (
+            solver.status == "running"
+            and checkpoint is not None
+            and checkpoint.due()
+        ):
             if solver.LU is not None and last_factor_matrix[0] is None:
                 raise ValueError("BDF checkpoint is missing its factor matrix")
             snapshot = {
@@ -361,4 +425,11 @@ def integrate_bdf_checkpointed(
             "Declared CMB continuous evolution returned an "
             "incomplete state history"
         )
+    if retain_native_history:
+        row = transfer_native_history_row(storage, allow_durable=True)
+        if row is not None:
+            return row
+        if isinstance(storage, numpy.memmap):
+            raise ValueError("Unable to transfer BDF native history ownership")
+        return history
     return numpy.ascontiguousarray(history)

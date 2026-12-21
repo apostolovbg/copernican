@@ -1722,6 +1722,7 @@ def _ordinary_parity_payload(
             "metric_history_derivative_validation",
             "source_history_bundle_digest",
             "stage_diagnostic",
+            "unresolved_explicit_time_features",
         )
         retained_runtime_evidence = {
             key: _jsonable(runtime_evidence[key])
@@ -1775,6 +1776,8 @@ def _parity_runtime_evidence_issues(
     if not isinstance(evidence, Mapping):
         return ("ordinary result omitted raw runtime evidence",)
     issues: list[str] = []
+    if evidence.get("unresolved_explicit_time_features"):
+        issues.append("explicit time-feature resolution is unresolved")
     convergence = evidence.get("production_scalar_k_convergence")
     if not isinstance(convergence, Mapping) or not bool(
         convergence.get("converged", False)

@@ -25,9 +25,8 @@ bars. The counter updates log the stage label, completed steps and percentage,
 keeping the GUI monitor and log in sync while the logger focuses on statistics.
 
 Current proposal execution records parameter vectors, stage labels, elapsed
-times, and bounded CMB runtime evidence. Worker heartbeats and a configurable
-wall-time watchdog prevent one pathological declared evaluation from making a
-whole ensemble step appear idle forever.
+times, and bounded CMB runtime evidence. Worker heartbeats report progress;
+an optional wall-time watchdog reports interrupted proposals as incomplete.
 
 Version 7.2.10 extends the reproducibility contract by constructing every
 NumPy :class:`~numpy.random.Generator` from the shared
@@ -156,12 +155,12 @@ SAMPLER_SETTINGS = (
         key="cmb_evaluation_timeout_seconds",
         label="CMB proposal timeout (s)",
         description=(
-            "Maximum wall time for one worker proposal before it is "
-            "rejected and sampling continues."
+            "Optional worker proposal wall time; expiry stops sampling "
+            "as incomplete. Zero disables the watchdog."
         ),
         dtype="float",
-        default=300.0,
-        hint="300=5 minutes",
+        default=0.0,
+        hint="0=disabled",
     ),
 )
 SAMPLER_PROGRESS_CHUNKS = (
@@ -281,7 +280,7 @@ class _ActiveLogProbability:
 
 _WORKER_LOG_PROBABILITY: _ActiveLogProbability | None = None
 _WORKER_PHASE = "worker_initialization"
-_WORKER_EVALUATION_TIMEOUT_SECONDS = 300.0
+_WORKER_EVALUATION_TIMEOUT_SECONDS = 0.0
 _WORKER_HEARTBEAT_INTERVAL_SECONDS = 30.0
 
 
@@ -426,7 +425,7 @@ def _stage_heartbeat(
 
 def _initialize_mcmc_worker(
     log_probability: _ActiveLogProbability,
-    timeout_seconds: float = 300.0,
+    timeout_seconds: float = 0.0,
 ) -> None:
     """Install one sampler callable and compile worker-local static assets."""
 
@@ -450,10 +449,14 @@ def _initialize_mcmc_worker(
     log_probability.set_phase(_WORKER_PHASE)
     log_probability.prepare_worker_runtime()
     logging.getLogger().info(
-        "MCMC worker runtime prepared in %.3fs; proposal timeout=%.1fs; "
+        "MCMC worker runtime prepared in %.3fs; proposal timeout=%s; "
         "heartbeat=%.1fs.",
         max(perf_counter() - runtime_started, 0.0),
-        _WORKER_EVALUATION_TIMEOUT_SECONDS,
+        (
+            f"{_WORKER_EVALUATION_TIMEOUT_SECONDS:.1f}s"
+            if _WORKER_EVALUATION_TIMEOUT_SECONDS
+            else "disabled"
+        ),
         _WORKER_HEARTBEAT_INTERVAL_SECONDS,
     )
 
@@ -570,8 +573,7 @@ def _worker_batch_log_probability(
 
     if _WORKER_LOG_PROBABILITY is None:
         raise RuntimeError("MCMC worker runtime was not initialized")
-    # Keep the batch API's ordering while applying the watchdog independently
-    # to every proposal.  A stalled member must not hold an entire batch open.
+    # Keep the batch API's ordering and apply any watchdog per proposal.
     coordinates = numpy.asarray(positions, dtype=float)
     if coordinates.ndim == 1:
         coordinates = coordinates[numpy.newaxis, :]
@@ -1174,7 +1176,7 @@ def _ensemble_performance_envelope(
     batch_count: int = 0,
     batch_items: int = 0,
     batch_elapsed_seconds: float = 0.0,
-    cmb_evaluation_timeout_seconds: float = 300.0,
+    cmb_evaluation_timeout_seconds: float = 0.0,
 ) -> dict[str, object]:
     """Build serialisable timing and worker-resource provenance."""
 
@@ -1230,7 +1232,7 @@ def sample_parameters(
     display_progress: bool = True,
     progress_callback: Callable[[dict[str, object]], None] | None = None,
     cmb_batch_size: int = 0,
-    cmb_evaluation_timeout_seconds: float = 300.0,
+    cmb_evaluation_timeout_seconds: float = 0.0,
     cmb_solver: Any | str | None = None,
 ) -> dict[str, Any]:
     """Sample cosmological parameters with joint dataset support.
@@ -1245,7 +1247,9 @@ def sample_parameters(
     walker ensemble expands as needed so every worker process remains busy
     throughout burn-in and production.  ``display_progress`` disables the
     console progress bar when ``False`` so automated pipelines can execute
-    quietly.
+    quietly. ``cmb_evaluation_timeout_seconds`` defaults to zero (disabled);
+    a positive value limits each worker proposal and reports an incomplete
+    execution on expiry. Serial evaluations do not use the worker watchdog.
     """
 
     logger = logging.getLogger()
@@ -1258,22 +1262,28 @@ def sample_parameters(
             cmb_batch_size,
         )
     try:
+        if isinstance(cmb_evaluation_timeout_seconds, bool):
+            raise ValueError("boolean is not a timeout")
         cmb_evaluation_timeout_seconds = float(cmb_evaluation_timeout_seconds)
     except (TypeError, ValueError) as exc:
         raise ValueError(
-            "cmb_evaluation_timeout_seconds must be a finite positive "
+            "cmb_evaluation_timeout_seconds must be a finite nonnegative "
             "number"
         ) from exc
     if not math.isfinite(cmb_evaluation_timeout_seconds) or (
-        cmb_evaluation_timeout_seconds <= 0.0
+        cmb_evaluation_timeout_seconds < 0.0
     ):
         raise ValueError(
-            "cmb_evaluation_timeout_seconds must be a finite positive "
+            "cmb_evaluation_timeout_seconds must be a finite nonnegative "
             "number"
         )
     logger.info(
-        "MCMC proposal watchdog configured: timeout=%.1fs; heartbeat=%.1fs.",
-        cmb_evaluation_timeout_seconds,
+        "MCMC worker proposal watchdog: timeout=%s; heartbeat=%.1fs.",
+        (
+            f"{cmb_evaluation_timeout_seconds:.1f}s"
+            if cmb_evaluation_timeout_seconds
+            else "disabled"
+        ),
         _WORKER_HEARTBEAT_INTERVAL_SECONDS,
     )
     ensemble_started = perf_counter()
@@ -1436,6 +1446,14 @@ def sample_parameters(
             requested_pool=requested_pool,
             n_walkers=n_walkers,
         )
+        if (
+            pool_processes is not None
+            and cmb_evaluation_timeout_seconds > 0
+            and not hasattr(signal, "setitimer")
+        ):
+            raise ValueError(
+                "Worker proposal watchdog requires interval-timer support"
+            )
         worker_progress = None
         if requested_pool is None:
             if pool_processes is not None:
@@ -1754,6 +1772,7 @@ def sample_parameters(
         production_steps=n_steps,
         failed_requests=failed_requests,
         cmb_batch_size=cmb_batch_size,
+        cmb_evaluation_timeout_seconds=cmb_evaluation_timeout_seconds,
         batch_count=(0 if sampler_pool is None else sampler_pool.batch_count),
         batch_items=0 if sampler_pool is None else sampler_pool.batch_items,
         batch_elapsed_seconds=(

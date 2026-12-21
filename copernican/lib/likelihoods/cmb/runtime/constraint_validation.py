@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import ChainMap
 from typing import Any, Iterable, Mapping
 
 import numpy
@@ -9,7 +10,10 @@ import numpy
 from ....perturbation_contract import _evaluate_compiled_expression_noerr
 from ..errors import ConstraintViolationError, NonFiniteEvolutionError
 from .background import _coerce_numeric_scalar
-from .evolution import _scalar_einstein_constraint_metrics
+from .evolution import (
+    _BoundedRawGraphContext,
+    _scalar_einstein_constraint_metrics,
+)
 from .scaled_arithmetic import (
     ScaledContext,
     compile_scaled_expression,
@@ -120,7 +124,11 @@ def _validate_declared_conservation_rules(
     resolved_context = (
         ScaledContext(context, cache_base=False)
         if isinstance(context, ScaledContext)
-        else dict(context)
+        else (
+            ChainMap({}, context)
+            if isinstance(context, _BoundedRawGraphContext)
+            else dict(context)
+        )
     )
     selected_rule_names = (
         None if rule_names is None else {str(name) for name in rule_names}

@@ -35,6 +35,37 @@ class DurableHistoryTestCase(unittest.TestCase):
         self.key = ("mode", 0.3, (b"weights", 63))
         self.values = {"source": numpy.array([1.0, 2.0, 3.0])}
 
+    def test_normalized_native_scales_require_exact_exponent_encoding(self):
+        """Reject incomplete and malformed retained-exponent scales."""
+
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            encode_scale_exponents,
+        )
+
+        mantissa = durable_history.NORMALIZED_HISTORY_SCALES
+        exponent = durable_history.NORMALIZED_HISTORY_SCALE_EXPONENTS
+        key = ("native_evolution_history", "mode")
+        products = {
+            "eta": numpy.array([0.0, 1.0]),
+            "state:x": numpy.array([1.0, 2.0]),
+            mantissa: numpy.array([0.5]),
+            exponent: encode_scale_exponents([-(2**80)]),
+        }
+        durable_history._validate_history_vectors(key, products)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            durable_history._validate_history_vectors(
+                key,
+                {
+                    name: value
+                    for name, value in products.items()
+                    if name != exponent
+                },
+            )
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            durable_history._validate_history_vectors(
+                key, {**products, exponent: numpy.array([49.5])}
+            )
+
     def _mapped_products(self):
         """Use a permuted complete mapped row spanning multiple tiles."""
 
@@ -782,6 +813,55 @@ class DurableHistoryTestCase(unittest.TestCase):
             ):
                 pass
 
+    def test_rk_checkpoint_skips_filesystem_checks_until_due(self):
+        """An inactive prefix is rechecked when a publication is due."""
+
+        histories = numpy.arange(18.0).reshape(1, 6, 3)
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            with mock.patch.object(
+                durable_history.time, "monotonic", return_value=0
+            ):
+                first = durable_history.RKCheckpoint(
+                    store, ("first",), interval_seconds=0
+                )
+                second = durable_history.RKCheckpoint(
+                    store, ("second",), interval_seconds=0
+                )
+                first.record(histories, 1, stats)
+                second.record(histories, 2, stats)
+            first.interval_seconds = 30
+            original = evidence_assets.contained_path
+            with (
+                mock.patch.object(
+                    durable_history.time, "monotonic", return_value=1
+                ),
+                mock.patch.object(
+                    evidence_assets, "contained_path", wraps=original
+                ) as contained_path,
+            ):
+                first.record(histories, 1, stats)
+                contained_path.assert_not_called()
+            self.assertEqual(first.published_chunks, 1)
+            with mock.patch.object(
+                durable_history.time, "monotonic", return_value=31
+            ):
+                first.record(histories, 1, stats)
+            self.assertEqual(first.published_chunks, 2)
+            self.assertEqual(len(first.entries), 1)
+            restored = numpy.empty_like(histories)
+            self.assertEqual(first.restore(restored), (1, stats))
+            numpy.testing.assert_array_equal(restored[:, :2], histories[:, :2])
+
     def test_checkpoint_only_retires_bdf_and_rk_across_modes(self):
         """An interleaved BDF prefix is rebuilt after an RK replacement."""
 
@@ -822,6 +902,139 @@ class DurableHistoryTestCase(unittest.TestCase):
             restored = numpy.empty_like(history)
             self.assertEqual(bdf.restore(restored), final_state)
             numpy.testing.assert_array_equal(restored, history)
+
+    def test_restart_protects_later_rk_and_bdf_until_restored(self):
+        """Earlier attempts cannot replace the last interrupted prefix."""
+
+        rk_history = numpy.arange(12.0).reshape(1, 4, 3)
+        bdf_history = numpy.arange(8.0).reshape(2, 4)
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        state = {"accepted_steps": 2, "t": 1.0, "evaluated": 2, "nfev": 5}
+        for target_kind in ("rk", "bdf"):
+            with self.subTest(target=target_kind):
+                root = self.root / target_kind
+                with durable_history.retain_durable_histories(
+                    root,
+                    self.identity,
+                    "cases/interrupted",
+                    checkpoint_only=True,
+                ) as store:
+                    if target_kind == "rk":
+                        target = durable_history.RKCheckpoint(
+                            store, ("later",), interval_seconds=0
+                        )
+                        target.record(rk_history, 1, stats)
+                    else:
+                        target = durable_history.BDFCheckpoint(
+                            store, ("later",), interval_seconds=0
+                        )
+                        target.record(bdf_history, 2, state)
+                    original = (
+                        root / "resume/active-checkpoint.json"
+                    ).read_bytes()
+                with self.assertRaisesRegex(
+                    RuntimeError, "interrupted replay"
+                ):
+                    with durable_history.retain_durable_histories(
+                        root,
+                        self.identity,
+                        "cases/replay-interrupted",
+                        checkpoint_only=True,
+                    ) as store:
+                        early = durable_history.RKCheckpoint(
+                            store, ("earlier",), interval_seconds=0
+                        )
+                        early.record(rk_history, 1, stats)
+                        self.assertEqual(store.deferred_checkpoint_writes, 1)
+                        raise RuntimeError("interrupted replay")
+                with durable_history.retain_durable_histories(
+                    root, self.identity, "cases/retry", checkpoint_only=True
+                ) as store:
+                    earlier = durable_history.RKCheckpoint(
+                        store, ("earlier",), interval_seconds=0
+                    )
+                    earlier.record(rk_history, 1, stats)
+                    self.assertEqual(store.deferred_checkpoint_writes, 1)
+                    self.assertEqual(
+                        (root / "resume/active-checkpoint.json").read_bytes(),
+                        original,
+                    )
+                    if target_kind == "rk":
+                        target = durable_history.RKCheckpoint(
+                            store, ("later",), interval_seconds=0
+                        )
+                        target.record(rk_history, 1, stats)
+                        restored = numpy.empty_like(rk_history)
+                        self.assertEqual(target.restore(restored), (1, stats))
+                        numpy.testing.assert_array_equal(
+                            restored[:, :2], rk_history[:, :2]
+                        )
+                    else:
+                        target = durable_history.BDFCheckpoint(
+                            store, ("later",), interval_seconds=0
+                        )
+                        self.assertFalse(target.due())
+                        target.record(bdf_history, 2, state)
+                        restored = numpy.empty_like(bdf_history)
+                        self.assertEqual(target.restore(restored), state)
+                        numpy.testing.assert_array_equal(
+                            restored[:, :2], bdf_history[:, :2]
+                        )
+                        earlier.record(rk_history, 1, stats)
+                        self.assertFalse(store.restart_restored)
+                        self.assertIsNotNone(store.restart_pending)
+                        target.confirm_restore()
+                    self.assertTrue(store.restart_restored)
+                    self.assertIsNone(store.restart_pending)
+                    earlier.record(rk_history, 2, stats)
+                    self.assertEqual(
+                        earlier.restore(numpy.empty_like(rk_history)),
+                        (2, stats),
+                    )
+                    self.assertEqual(len(list(root.rglob("*.npz"))), 1)
+
+    def test_failed_restart_keeps_retained_checkpoint_protected(self):
+        """A corrupted target cannot authorize another checkpoint write."""
+
+        histories = numpy.arange(12.0).reshape(1, 4, 3)
+        stats = {
+            "rk_stage_count": 4,
+            "total_substep_count": 1,
+            "maximum_substeps": 1,
+            "split_interval_count": 0,
+            "split_group_count": 0,
+            "completed_work": 2,
+        }
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/first", checkpoint_only=True
+        ) as store:
+            target = durable_history.RKCheckpoint(
+                store, ("later",), interval_seconds=0
+            )
+            target.record(histories, 1, stats)
+            artifact = target.entries[0]["artifact"]
+        path = self.root / artifact["path"]
+        path.write_bytes(path.read_bytes() + b"damaged")
+        with durable_history.retain_durable_histories(
+            self.root, self.identity, "cases/retry", checkpoint_only=True
+        ) as store:
+            target = durable_history.RKCheckpoint(store, ("later",))
+            with self.assertRaises(ValueError):
+                target.restore(numpy.empty_like(histories))
+            earlier = durable_history.RKCheckpoint(
+                store, ("earlier",), interval_seconds=0
+            )
+            earlier.record(histories, 1, stats)
+            self.assertIsNotNone(store.restart_pending)
+            self.assertFalse(store.restart_restored)
+            self.assertEqual(store.deferred_checkpoint_writes, 1)
 
     def test_first_checkpoint_recovers_or_cleans_interrupted_publication(self):
         """The first index is recovered, or unindexed chunks are removed."""
@@ -970,6 +1183,12 @@ class DurableHistoryTestCase(unittest.TestCase):
                 store, ("second",), interval_seconds=0
             )
             self.assertIsNone(second.restore(numpy.empty_like(histories)))
+            second.record(histories, 2, stats)
+            self.assertEqual(store.deferred_checkpoint_writes, 1)
+            first = durable_history.RKCheckpoint(store, ("first",))
+            self.assertEqual(
+                first.restore(numpy.empty_like(histories)), (1, stats)
+            )
             second.record(histories, 2, stats)
             restored = numpy.empty_like(histories)
             self.assertEqual(second.restore(restored), (2, stats))
@@ -1188,7 +1407,15 @@ scope = (without_durable_histories() if sys.argv[2] == "cold" else
          retain_durable_histories(
              sys.argv[1], identity, "cases/" + sys.argv[2],
              checkpoint_only=True))
-with scope:
+with scope as store:
+    if sys.argv[2] == "resumed":
+        import numpy
+        earlier = RKCheckpoint(store, ("earlier",), interval_seconds=0)
+        earlier.record(numpy.zeros((1, 4, 1)), 1, {
+            "rk_stage_count": 4, "total_substep_count": 1,
+            "maximum_substeps": 1, "split_interval_count": 0,
+            "split_group_count": 0, "completed_work": 2})
+        assert store.deferred_checkpoint_writes == 1
     with retain_source_histories(max_bytes=0):
         result = execution._compute_custom_cmb_spectrum_data_impl(
             contract, (2,), source_probe=(0.001,),
@@ -1198,7 +1425,8 @@ with scope:
                    for name, values in result.sources[0.001].items()}
         print(json.dumps({"digests": digests,
             "restored": result.runtime_envelope.get(
-                "scalar_checkpoint_restored_intervals", 0)}))
+                "scalar_checkpoint_restored_intervals", 0),
+            "restart_restored": store.restart_restored if store else False}))
 """
         outputs = []
         for attempt in ("interrupted", "resumed", "cold"):
@@ -1216,6 +1444,7 @@ with scope:
             if attempt != "interrupted":
                 outputs.append(json.loads(result.stdout))
         self.assertEqual(outputs[0]["restored"], 3)
+        self.assertTrue(outputs[0]["restart_restored"])
         self.assertEqual(outputs[0]["digests"], outputs[1]["digests"])
         self.assertEqual(len(list(self.root.rglob("*.rk-index.json"))), 1)
         self.assertFalse(list(self.root.rglob("*.product-index.json")))
@@ -1665,7 +1894,9 @@ waves = (0.001,) if sys.argv[2] == "interrupted" else (0.001, 0.002)
 background_signatures = []
 original_get = DurableHistories.get
 def record_background(self, key):
-    if isinstance(key, tuple) and len(key) == 11:
+    if (isinstance(key, tuple) and len(key) > 8
+            and ("explicit_evolution_grid", 1) in key
+            and execution._DECLARED_TIME_FEATURE_VERSION in key):
         background_signatures.append(key[8])
     return original_get(self, key)
 DurableHistories.get = record_background

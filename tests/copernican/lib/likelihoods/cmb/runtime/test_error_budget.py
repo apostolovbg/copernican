@@ -67,6 +67,39 @@ class ObservableErrorBudgetTestCase(unittest.TestCase):
         self.assertGreater(numpy.max(absolute["s"]), 0.9)
         self.assertEqual(errors["s"]["relative_error"], 1.0)
 
+    def test_native_feature_anchor_preserves_narrow_source_uncertainty(self):
+        """Keep a resolved narrow feature in the source error envelope."""
+
+        center, width = 0.501234, 1e-6
+        sparse = numpy.linspace(0.0, 1.0, 17)
+        native = numpy.unique(
+            numpy.append(numpy.linspace(0.0, 1.0, 2049), center)
+        )
+
+        def feature(eta):
+            return numpy.exp(-(((eta - center) / width) ** 2)) / (
+                width * numpy.sqrt(numpy.pi)
+            )
+
+        sparse_values = feature(sparse)
+        native_values = feature(native)
+        relative, absolute, errors = source_representation_envelope(
+            sparse,
+            {"feature": sparse_values},
+            native,
+            {"feature": native_values},
+        )
+        interpolated = CubicSpline(sparse, sparse_values)(native)
+        bound = numpy.interp(native, sparse, relative["feature"]) * numpy.max(
+            abs(interpolated)
+        ) + numpy.interp(native, sparse, absolute["feature"])
+        self.assertTrue(numpy.all(abs(interpolated - native_values) <= bound))
+        self.assertAlmostEqual(errors["feature"]["relative_error"], 1.0)
+        self.assertAlmostEqual(
+            errors["feature"]["absolute_error"] * width * numpy.sqrt(numpy.pi),
+            1.0,
+        )
+
     def test_zero_source_retains_absolute_uncertainty_in_projection(self):
         from copernican.lib.likelihoods.cmb.runtime import (
             background,

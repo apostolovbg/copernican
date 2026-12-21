@@ -37,6 +37,63 @@ class CompletionProductsTestCase(unittest.TestCase):
                     directory, entry, array_paths=(("absent",),)
                 )
 
+    def test_streamed_readback_uses_destination_and_preserves_digest(self):
+        """Restore noncontiguous numerical arrays without loading a copy."""
+
+        import hashlib
+
+        source = numpy.arange(63, dtype=">f8").reshape(7, 9)[::-1, ::2]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(products, "_ARRAY_BLOCK_CELLS", 5, create=True),
+        ):
+            entry = products.write_array_products(
+                directory,
+                "stream",
+                {"history": source, "state": numpy.ones(2)},
+            )
+            manifest = products.read_json_artifact(directory, entry)
+            self.assertEqual(
+                manifest["arrays"]["array_0"]["sha256"],
+                hashlib.sha256(source.tobytes()).hexdigest(),
+            )
+            destination = numpy.empty(
+                source.shape, dtype=source.dtype, order="F"
+            )
+            original_get = numpy.lib.npyio.NpzFile.__getitem__
+            accessed = []
+
+            def observe(archive, name):
+                accessed.append(name)
+                return original_get(archive, name)
+
+            with mock.patch.object(
+                numpy.lib.npyio.NpzFile, "__getitem__", observe
+            ):
+                loaded = products.read_array_products(
+                    directory,
+                    entry,
+                    materialize=True,
+                    array_destinations={("history",): destination},
+                )
+            self.assertNotIn("array_0", accessed)
+            self.assertIn("array_1", accessed)
+            self.assertTrue(
+                numpy.shares_memory(loaded["history"], destination)
+            )
+            self.assertFalse(loaded["history"].flags.writeable)
+            numpy.testing.assert_array_equal(destination, source)
+            for wrong in (
+                numpy.empty((2, 2), dtype=source.dtype),
+                numpy.empty(source.shape, dtype="f4"),
+            ):
+                with self.assertRaisesRegex(ValueError, "destination"):
+                    products.read_array_products(
+                        directory,
+                        entry,
+                        array_destinations={("history",): wrong},
+                    )
+
     def test_array_payloads_round_trip_without_dtype_or_shape_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             expected = numpy.arange(12, dtype=numpy.longdouble).reshape(3, 4)
@@ -206,6 +263,24 @@ class CompletionProductsTestCase(unittest.TestCase):
                     directory, "nan.json", {"x": float("nan")}
                 )
             self.assertFalse((Path(directory) / "nan.json").exists())
+
+    def test_rehashed_nonfinite_array_cannot_forge_readback(self):
+        """A forged null digest must not make nonfinite data valid."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            entry = products.write_array_products(
+                directory, "case", {"x": numpy.array([1.0])}
+            )
+            manifest = products.read_json_artifact(directory, entry)
+            binary = Path(directory) / manifest["binary"]["path"]
+            numpy.savez_compressed(binary, array_0=numpy.array([numpy.nan]))
+            manifest["binary"]["sha256"] = products._file_sha256(binary)
+            manifest["arrays"]["array_0"]["sha256"] = None
+            forged = products.write_json_artifact(
+                directory, "forged.json", manifest
+            )
+            with self.assertRaisesRegex(ValueError, "array differs"):
+                products.read_array_products(directory, forged)
 
     def test_contained_path_rejects_symlink_escape(self):
         with tempfile.TemporaryDirectory() as directory:

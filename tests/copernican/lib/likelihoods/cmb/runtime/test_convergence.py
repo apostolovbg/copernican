@@ -23,6 +23,7 @@ from copernican.lib.likelihoods.cmb.runtime.convergence import (
     require_convergence,
     resolve_declared_numerical_envelope,
     resolve_production_scalar_convergence,
+    tighter_continuous_tolerances,
 )
 
 
@@ -98,6 +99,27 @@ def _final_tier_contract() -> dict[str, object]:
 
 class ConvergenceTestCase(unittest.TestCase):
     """Validate final accuracy tiers and physical refinement reports."""
+
+    def test_continuous_tolerance_refinement_respects_float_limits(self):
+        """Reject references that SciPy would clamp or that underflow."""
+
+        refined = tighter_continuous_tolerances(1.0e-5, 1.0e-8)
+        self.assertAlmostEqual(refined[0], 1.0e-6)
+        self.assertAlmostEqual(refined[1], 1.0e-9)
+        self.assertIsNone(
+            tighter_continuous_tolerances(
+                100.0 * numpy.finfo(float).eps, 1.0e-9
+            )
+        )
+        self.assertIsNone(
+            tighter_continuous_tolerances(1.0e-5, numpy.nextafter(0.0, 1.0))
+        )
+        for rtol, atol in ((0.0, 1.0), (1.0, -1.0), (numpy.nan, 1.0)):
+            with (
+                self.subTest(rtol=rtol, atol=atol),
+                self.assertRaises(ValueError),
+            ):
+                tighter_continuous_tolerances(rtol, atol)
 
     def test_public_symbols_expose_final_thresholds(self) -> None:
         """The convergence module exposes the roadmap acceptance surface."""

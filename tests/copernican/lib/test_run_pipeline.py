@@ -64,6 +64,28 @@ def patch_unrelated_pipeline_plots(stack):
 class RunPipelineBehaviorTestCase(unittest.TestCase):
     """Run the actual sampler/likelihood/output composition on tiny data."""
 
+    def test_pipeline_rejects_boolean_worker_timeout(self):
+        """Do not silently turn a boolean setting into one second."""
+
+        control, reference, sne, comparison, plan = bounded_pipeline_inputs()
+        plan["cmb_evaluation_timeout_seconds"] = True
+        with (
+            mock.patch.object(module.console_output, "write"),
+            self.assertRaisesRegex(ValueError, "finite nonnegative"),
+        ):
+            module.execute_run_pipeline(
+                control_model_plugin=control,
+                test_model_plugin=reference,
+                sampler_module=sampler_mcmc,
+                sne_data_df=sne,
+                bao_data_df=None,
+                cmb_data_df=None,
+                sampling_plan=plan,
+                output_dir="unused",
+                run_start_ts="unused",
+                comparison=comparison,
+            )
+
     def test_real_pipeline_preserves_free_fixed_roles_and_cmb_outputs(self):
         control, reference, sne, comparison, plan = bounded_pipeline_inputs()
         observations = explicit_cmb_observations()
@@ -111,6 +133,15 @@ class RunPipelineBehaviorTestCase(unittest.TestCase):
             for fit in result[:2]:
                 self.assertTrue(fit["success"])
                 self.assertAlmostEqual(fit["chi2_cmb"], 45.4)
+                self.assertEqual(
+                    fit["ensemble_performance"][
+                        "cmb_evaluation_timeout_seconds"
+                    ],
+                    0.0,
+                )
+            module.console_output.write.assert_any_call(
+                "CMB worker proposal timeout disabled."
+            )
             self.assertGreater(
                 float(numpy.max(numpy.ptp(result[0]["samples"], axis=(0, 1)))),
                 0.0,

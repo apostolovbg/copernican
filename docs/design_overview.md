@@ -102,6 +102,12 @@ CMB contracts use the declared-math graph CCMBS solver in
 The stable public execution identity is `ccmbs`; internal hardware selection
 is recorded separately. User interfaces keep
 control/test model, sampler, and CMB solver selections independent.
+Current evolution retains full native state trajectories, with large histories
+mapped to temporary files. Batch sizing bounds live work rather than total
+history disk use. Resource-aware batching and streaming the required products
+are planned changes, and full-window matched scientific acceptance remains
+open.
+
 * One immutable graph carries variables, derived quantities,
  differential equations, algebraic constraints, closures, source terms,
  initial conditions, observable mappings, validity notes, and numerical

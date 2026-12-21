@@ -2107,6 +2107,16 @@ def run_completion_point(
                             + durable.product_hits,
                             "product_writes": previous.get("product_writes", 0)
                             + durable.product_writes,
+                            "restart_pending": durable.restart_pending
+                            is not None,
+                            "restart_restored": previous.get(
+                                "restart_restored", False
+                            )
+                            or durable.restart_restored,
+                            "deferred_checkpoint_writes": previous.get(
+                                "deferred_checkpoint_writes", 0
+                            )
+                            + durable.deferred_checkpoint_writes,
                         }
 
         started = time.perf_counter()

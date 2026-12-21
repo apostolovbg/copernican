@@ -19,6 +19,8 @@ from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
     _ScaledContextRewriter,
     compile_scaled_context,
     compile_scaled_expression,
+    decode_scale_exponents,
+    encode_scale_exponents,
     evaluate_scaled_equations,
     physical_array,
     scaled_gradient,
@@ -86,6 +88,32 @@ class ScaledArrayTestCase(unittest.TestCase):
                 numpy.signbit(vector), numpy.signbit(scalar)
             )
 
+    def test_scalar_products_and_quotients_match_vector_edge_cases(self):
+        """Keep signed zeros and non-finite arithmetic on the scalar path."""
+
+        values = (0.0, -0.0, 1.0, -1.0, numpy.inf, -numpy.inf, numpy.nan)
+        left = numpy.asarray([lhs for lhs in values for _ in values])
+        right = numpy.asarray([rhs for _ in values for rhs in values])
+        for operation in (numpy.multiply, numpy.divide):
+            with self.subTest(operation=operation.__name__):
+                vector = operation(
+                    ScaledArray(left), ScaledArray(right)
+                ).as_float()
+                scalar = numpy.asarray(
+                    [
+                        operation(
+                            ScaledArray(lhs), ScaledArray(rhs)
+                        ).as_float()
+                        for lhs, rhs in zip(left, right)
+                    ]
+                )
+                numpy.testing.assert_array_equal(vector, scalar)
+                defined = ~numpy.isnan(vector)
+                numpy.testing.assert_array_equal(
+                    numpy.signbit(vector[defined]),
+                    numpy.signbit(scalar[defined]),
+                )
+
     def test_domain_errors_overflow_and_zero_signs_remain_visible(self):
         """Reject a negative unrepresentable input and retain overflow."""
 
@@ -109,6 +137,38 @@ class ScaledArrayTestCase(unittest.TestCase):
         numpy.testing.assert_array_equal(
             (vector / vector).as_float(), [1.0, 1.0]
         )
+
+    def test_exponents_do_not_wrap_at_signed_integer_boundaries(self):
+        """Keep tiny scalar and broadcast values below the int64 range."""
+
+        exponent = -(2**62) - 100
+        small = ScaledArray(0.5, exponent)
+        product = small * small
+        self.assertEqual(product.mantissa, 0.5)
+        self.assertEqual(product.exponent, 2 * exponent - 1)
+        shifted = ScaledArray(small, -(2**62))
+        self.assertEqual(shifted.mantissa, 0.5)
+        self.assertEqual(shifted.exponent, exponent - 2**62)
+
+        edge = ScaledArray(0.5, -(2**63) + 1)
+        quotient = edge / ScaledArray(4.0)
+        self.assertEqual(quotient.mantissa, 0.5)
+        self.assertEqual(quotient.exponent, -(2**63) - 1)
+        mixed = edge * ScaledArray(numpy.array([0.5]), [-1000])
+        self.assertEqual(float(mixed.mantissa[0]), 0.5)
+        self.assertEqual(int(mixed.exponent[0]), -(2**63) - 1000)
+        reverse = ScaledArray(numpy.array([0.5]), [-1000]) * edge
+        self.assertEqual(int(reverse.exponent[0]), -(2**63) - 1000)
+        shifted_vector = ScaledArray(edge, numpy.array([-1000, -1001]))
+        self.assertEqual(int(shifted_vector.exponent[0]), -(2**63) - 999)
+        self.assertEqual(int(shifted_vector.exponent[1]), -(2**63) - 1000)
+        vector = ScaledArray(numpy.array([0.5]), [exponent])
+        squared = vector * vector
+        self.assertEqual(int(squared.exponent[0]), 2 * exponent - 1)
+        divided = vector / ScaledArray(4.0)
+        self.assertEqual(int(divided.exponent[0]), exponent - 2)
+        summed = edge + ScaledArray(numpy.array([1024.0]))
+        numpy.testing.assert_array_equal(summed.as_float(), [1024.0])
 
     def test_compile_scaled_context_preserves_order_and_suppression(self):
         """Keep underflowed literal products and declared value ordering."""
@@ -229,6 +289,73 @@ class NormalizedHistoriesTestCase(unittest.TestCase):
         amplified = (histories["x"] * 1.0e300).as_float()
         self.assertGreater(float(amplified[0]), 0.0)
         numpy.testing.assert_array_equal(histories["y"].as_float(), [2.0, 3.0])
+
+    def test_scale_exponents_roundtrip_beyond_binary64_and_int64(self):
+        """Keep exact exponents through the numeric history representation."""
+
+        exponents = numpy.array(
+            [-2148, -(2**80), -(2**15000), 1], dtype=object
+        )
+        encoded = encode_scale_exponents(exponents)
+        restored = decode_scale_exponents(encoded, 4)
+        numpy.testing.assert_array_equal(restored, exponents)
+        with self.assertRaisesRegex(ValueError, "must be a vector"):
+            encode_scale_exponents([1.5])
+        for invalid, count in (
+            ([45.0], 1),
+            ([49.5], 1),
+            (encoded, 2),
+            ([1, 1, 0], 1),
+            ([1, 0, 128, 0], 1),
+            ([1, 0, 1, 0], 1),
+            ([1, 0, 2, 1], 1),
+            ([1, 0, 0, 0], 1),
+            ([1, 0, 256], 1),
+        ):
+            with self.subTest(invalid=invalid, count=count):
+                with self.assertRaisesRegex(ValueError, "invalid"):
+                    decode_scale_exponents(invalid, count)
+
+        scales = ScaledArray([0.75, 0.5], [-2148, -(2**80)])
+        histories = NormalizedHistories({"x": [0.25], "y": [1.0]}, scales)
+        self.assertEqual(histories["x"].as_float()[0], 0.0)
+        self.assertGreater(
+            float((histories["x"] * 1e300 * 1e300).as_float()[0]), 0.0
+        )
+        self.assertEqual(histories["y"].exponent[0], -(2**80))
+        replaced = histories.with_scaled_history("x", histories["y"])
+        self.assertEqual(replaced["x"].exponent[0], -(2**80))
+
+    def test_normalized_histories_validate_finite_values_in_blocks(self):
+        """Large source rows cannot allocate a full-length finite mask."""
+
+        from unittest import mock
+
+        from copernican.lib.likelihoods.cmb.runtime import scaled_arithmetic
+
+        original_isfinite = numpy.isfinite
+        checked_sizes = []
+
+        def observe(values):
+            checked_sizes.append(numpy.size(values))
+            return original_isfinite(values)
+
+        with (
+            mock.patch.object(
+                scaled_arithmetic,
+                "_HISTORY_FINITE_BLOCK_CELLS",
+                8,
+                create=True,
+            ),
+            mock.patch.object(numpy, "isfinite", side_effect=observe),
+        ):
+            result = NormalizedHistories({"x": numpy.arange(31.0)}, [1.0])
+            self.assertEqual(len(result), 1)
+            invalid = numpy.arange(31.0)
+            invalid[-1] = numpy.nan
+            with self.assertRaisesRegex(ValueError, "must be finite"):
+                NormalizedHistories({"x": invalid}, [1.0])
+        self.assertLessEqual(max(checked_sizes), 8)
 
     def test_with_scaled_history_preserves_amplified_subnormal_samples(self):
         """Replace a state without rounding before later amplification."""

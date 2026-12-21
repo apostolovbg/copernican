@@ -1,5 +1,5 @@
 # Declared CMB Solver Convention
-**Last Updated:** 2026-12-05
+**Last Updated:** 2026-12-21
 **Project Version:** 12.0.26
 
 ## Overview
@@ -20,8 +20,8 @@ provenance, phase timings, solver identity, and a typed failure when
 evaluation cannot complete. Internal CPU and accelerator backends are chosen
 by CCMBS without changing samplers or likelihood callers.
 
-Slice Sixteen provides that optional boundary without adding Taichi to the
-ordinary runtime. CCMBS records path-free Metal, Vulkan, or CUDA candidate
+This optional acceleration boundary does not add Taichi to the ordinary
+runtime. CCMBS records path-free Metal, Vulkan, or CUDA candidate
 evidence and uses a fixed-shape exact two-state collision pilot only after
 CPU-equivalence validation. Unsupported full-graph work falls back inside
 CCMBS to the CPU path, so CPU-only tests remain deterministic.
@@ -98,7 +98,13 @@ The evolution owner plans its native history independently of projection.
 Large batched RK trajectories use scoped temporary mappings; chunk sizing
 bounds live RK working arrays rather than thinning saved states. Runtime
 accounting separates resident ndarray cells, logical mapped history cells
-and the operating system's file cache. Request-owned raw source retention in
+and the operating system's file cache. Full requests can therefore require
+substantial temporary disk space as well as time. Resource-aware full-history
+batching and streaming of the graph's required products are planned; they are
+not current production behavior. Full-window matched scientific acceptance
+remains open.
+
+Request-owned raw source retention in
 `runtime/history_store.py` survives global LRU eviction through refinements.
 Eligible oversized mapped RK histories with durable retention write a
 temporary blocked companion as rows complete or checkpoints are restored.
@@ -327,6 +333,13 @@ well as streaming and expansion. In the analytic forced-damping limit, exact
 exponentials with a large optical step can be stable and still miss nearly
 all of the driven equilibrium. The governed scalar and batch schedules now
 resolve that optical phase without imposing it on an active fast manifold.
+For a single unrelaxed mode with one state-independent affine exact block,
+the inactive collision-dominated path may use a forced exponential midpoint
+step on the same substeps. It includes the declared collision matrix, damping,
+and the left-to-midpoint change in the operator. Active, unsupported and
+underflowing steps retain the original split. The integration version is part
+of source, native-history and checkpoint identities. Independent refinement
+checks still determine numerical acceptance.
 
 Source-grid states use a C1 shape-preserving cubic Hermite interpolant of
 the native evolved states. Stable weighted harmonic slopes avoid reciprocal
@@ -1391,6 +1404,11 @@ afterward. The declared case-B coefficient includes the standard RECFAST
 multilevel-atom correction, while declared recombination quantity hooks
 remain authoritative.
 The hydrogen/Peebles path is an adapter rather than a solver prerequisite.
+A scalar Radau variant retains the pinned SciPy 1.12.0 adaptive method and
+the existing relative and absolute tolerances. It evaluates the complex
+collocation product using scalar arithmetic so NumPy array alignment does not
+change that product between solves. Checkpoints still bind the exact resulting
+background grids; the change does not relax identity checks.
 A theory with another recombination ontology may declare arbitrary named
 quantities and map `electron_fraction`, `opacity`, and `visibility` through
 `background.recombination.roles`; optional state, rate,
@@ -1903,11 +1921,70 @@ Projection kernels may also use radial work batches.
 q-resolved momentum states and declared vector or tensor states retain their
 declared state-slot layouts.
 
+Generic native evolution and generated fallback grids use the resolved
+`evolution_eta_sample_count`; independent references use their requested
+overrides. Source-history identities exclude histories saved before that
+grid selection was honored. For explicit `eta` subexpressions whose other
+inputs are immutable parameters or the actual mode `k`, `time_features.py`
+uses interval second-derivative bounds to add local nodes independently of
+the original samples. It supports arithmetic, integer powers, `exp`, `sin`,
+`cos`, and `sqrt` when their interval evaluation is well defined. Time-only
+derived aliases and collision coefficients use the same check. Source and
+angular grids retain source-feature nodes for the requested and refined
+waves. BDF constrains its internal steps at the selected native boundaries;
+its checkpoint identity includes those boundaries and the stepping method.
+Generated modes sharing a wave cohort reuse its sampled physical background
+grid; each mode still resolves and retains its own time-feature boundaries.
+Forced collision midpoint steps reuse validation of identical state-index
+layouts, with a bounded cache; changed or oversized layouts are revalidated.
+RK checkpoint-only retention checks for retired prefixes when a write is due,
+then keeps the existing atomic publication and identity checks. On a new
+attempt the retained RK or BDF prefix is protected until a matching restore
+has validated it completely. Earlier writes are deferred during replay, so
+an interruption before that restore preserves the old prefix but loses the
+recomputed work. Completion reports include restart and deferral status.
+
+This check bounds selected expression interpolation against an interval
+amplitude envelope. It is not a bound for the complete coupled evolution,
+source or observable, and it cannot discover features carried only by state
+or background values. The runtime envelope records unsupported explicit
+time expressions under `unresolved_explicit_time_features`. Independent
+convergence remains required, including for expressions not covered by this
+check. Unresolved explicit expressions prevent acceptance of a parity row.
+Result, source-history and native-checkpoint identities include the time
+feature algorithm version. When adaptive evolution is enabled,
+CCMBS compares states and sources with a same-grid solve at tenfold tighter
+relative and absolute ODE tolerances. The measured source difference enters
+the observable budget as a separate contribution. An unresolved comparison
+can promote those solver tolerances without increasing the output grid, and
+checkpoint identities include the exact controls. If floating-point limits
+prevent an independent comparison, the diagnostic is marked unresolved.
+Each selected mode needs an extra solve. When ODE tolerances are promoted,
+one scalar BDF reference may become the retried primary history if its full
+native identity and freshly validated initial state match exactly. It retains
+at most one existing temporary trajectory, limited to 16 MiB of resident
+arrays or an existing mapping; it creates no new persistent history. Other
+modes, boundary shooting, diagnostic requests and nonmatching trajectories
+are recomputed. The new attempt still performs its own convergence checks.
+These sampled comparisons are numerical evidence, not scientific acceptance.
+
 The continuous BDF implementation still converts scaled state operands to
 ordinary floating-point values during production evolution. Very small
 states can therefore underflow before a declared expression amplifies them.
 Retained-exponent arithmetic, normalized history storage and scaled source
 resolution are being integrated; they are not yet the production BDF route.
+Normalized initial-scale propagation retains exponents below binary64 range,
+including in native-history storage and checkpoint identities. The normalized
+states and derivatives themselves remain binary64, so this does not resolve
+later underflow, unbounded growth or end-to-end numerical convergence.
+Scalar and broadcast retained arithmetic promotes extreme exponent operations
+before they can wrap machine integers. Ordinary scalar products and quotients
+use the same mantissa arithmetic without allocating NumPy scalar operations.
+The retained scaled solver can also restart from an extended-range physical
+state, re-evaluating scales and newly activated drives without rounding that
+state to binary64 first. Its BDF checkpoint identity binds both the retained
+mantissas and exponents. Event detection and routing are not yet enabled by
+this capability.
 A bounded generated-hierarchy check covers source and Einstein-constraint
 diagnostics, and an end-boundary check exercises normalized shooting. Source
 contexts release converted base histories after each read and discard
@@ -1921,9 +1998,26 @@ at a time, reusing interpolation positions and weights across states.
 Floating-point report magnitudes can round to zero even when the retained
 comparison detects a nonzero error. A disabled-by-default normalized BDF
 version binds the selected representation to spectrum, transfer, source,
-native-history and checkpoint identities. Full native trajectory storage,
-full source-window processing and current-source WCDM verification remain
-required before production enablement.
+native-history and checkpoint identities. Normalized BDF trajectories above
+16 million state cells use a temporary state-major mapping. Dense-output
+sampling, checkpoint hashing and checkpoint readback process bounded blocks;
+the mapping is released after its final consumer. Its disk size and the
+retained checkpoint still grow with the trajectory. Affine normalized BDF
+Jacobian probes are grouped only when the declared dependency graph supplies
+a conservative sparse structure. Unknown inputs, unsupported coordinates,
+state-dependent collision coefficients and dense structures retain the full
+probe path. Grouping preserves the existing unit-probe method; cancellation
+can still erase coefficients in that method. Operating-system
+file cache is outside the working-array budget. Full source-window processing
+and current-source WCDM verification remain required before production
+enablement. Source-grid interpolation and indexed selections use bounded
+working blocks. Large raw and normalized sampled matrices and independent raw
+sink copies use temporary mappings. Raw source graphs retain computed rows in
+a separate 16 MiB cache and recompute evicted dependencies. Conservation
+validation reads those rows without first copying the whole graph. Native and
+target coordinate arrays, active histories, expression temporaries and the
+operating-system file cache remain outside those budgets. Explicit raw native
+diagnostic snapshots still retain their full histories.
 
 For a singleton compatible batch, `runtime/mode_evolution.py` prepares the
 direct equation-name order and state bindings once. It still checks the actual
@@ -2398,7 +2492,11 @@ adaptive state, sampled output, work counters and the matrix behind any
 reusable factorization. Restoration verifies the reconstructed LU factors
 exactly and rejects changed solver code or numerical identity. This depends
 on the pinned SciPy implementation; sampled states alone cannot restart the
-trajectory. Diagnostic stage audits do not reuse partial checkpoints.
+trajectory. Fresh checkpointed and uncheckpointed solves initialize the
+unused SciPy difference rows before the first step, so an uninitialized
+workspace cannot trigger invalid operations. Restored differences still come
+from the validated checkpoint, and its solver identity binds the initializer.
+Diagnostic stage audits do not reuse partial checkpoints.
 `runtime/background.py` shares a background across k-only refinements,
 while retaining the actual momentum quadrature, its parameters and the
 diagnostic grid mode in the background identity.
@@ -2673,7 +2771,7 @@ an early numerical failure produces no successful sampling provenance.
 These are controlled application checks, separate from statistical or
 scientific acceptance. The shipped Planck wide-table parser/covariance,
 reference-manifest mismatch, complete/incomplete lifecycle, GUI/CLI, and
-final sampler integration remain explicit Slice Nine obligations.
+final sampler integration remain open application obligations.
 
 ## References
 The canonical meanings and target equations above follow the standard

@@ -74,6 +74,17 @@ from tests.project.lib import scientific_acceptance
 class CCMBSDiagnosticTestCase(unittest.TestCase):
     """Verify raw fixed-point evidence is captured before plotting."""
 
+    def test_unresolved_explicit_time_feature_blocks_parity_evidence(self):
+        """A missed time-expression bound cannot certify a parity row."""
+
+        payload = {
+            "runtime_evidence": {
+                "unresolved_explicit_time_features": ["cosh(eta)"]
+            }
+        }
+        issues = diagnostics._parity_runtime_evidence_issues(payload)
+        self.assertIn("explicit time-feature resolution is unresolved", issues)
+
     @staticmethod
     def _declaration_without_solver_controls(model_data):
         """Keep legacy test controls out of source-validated YAML."""

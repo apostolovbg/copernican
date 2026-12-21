@@ -124,6 +124,58 @@ class CacheModuleTestCase(unittest.TestCase):
                     restored["z"].as_float(), numpy.arange(5) * 2.0
                 )
 
+    def test_normalized_history_retains_extended_scale_exponents(self):
+        """Spill and durable readback keep scales below binary64 range."""
+
+        from copernican.lib.likelihoods.cmb.durable_history import (
+            retain_durable_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.history_store import (
+            retain_source_histories,
+        )
+        from copernican.lib.likelihoods.cmb.runtime.scaled_arithmetic import (
+            NormalizedHistories,
+            ScaledArray,
+        )
+
+        eta = numpy.arange(3, dtype=float)
+        histories = NormalizedHistories(
+            {"z": [1.0, 2.0, 3.0], "a": [0.25, 0.5, 0.75]},
+            ScaledArray([0.5, 0.75], [-(2**15000), -2148]),
+        )
+
+        def verify(restored):
+            self.assertEqual(
+                restored.scales[restored._indices["z"]].exponent, -(2**15000)
+            )
+            expected = (histories["a"] * 1e300 * 1e300).as_float()
+            actual = (restored["a"] * 1e300 * 1e300).as_float()
+            numpy.testing.assert_array_equal(actual, expected)
+            self.assertGreater(float(actual[0]), 0.0)
+
+        with retain_source_histories(max_bytes=0):
+            cache.set_cmb_evolution_history("spill", eta, histories)
+            restored_eta, restored = cache.get_cmb_evolution_history("spill")
+            numpy.testing.assert_array_equal(restored_eta, eta)
+            verify(restored)
+
+        identity = {"physical": "a" * 64, "numerical": "b" * 64}
+        with tempfile.TemporaryDirectory() as root:
+            with (
+                retain_durable_histories(Path(root), identity, "first"),
+                retain_source_histories(max_bytes=0),
+            ):
+                cache.set_cmb_evolution_history("durable", eta, histories)
+            with (
+                retain_durable_histories(Path(root), identity, "second"),
+                retain_source_histories(max_bytes=0),
+            ):
+                restored_eta, restored = cache.get_cmb_evolution_history(
+                    "durable"
+                )
+                numpy.testing.assert_array_equal(restored_eta, eta)
+                verify(restored)
+
     def test_oversized_history_spills_without_a_resident_copy(self):
         """Oversized views spill directly instead of duplicating the matrix."""
 

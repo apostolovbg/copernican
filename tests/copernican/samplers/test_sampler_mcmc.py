@@ -35,6 +35,20 @@ from copernican.samplers.sampler_mcmc import (
 from tests.project.lib.cmb_solver_fixture import SyntheticCmbSolver
 
 
+class _SlowWorkerProposal:
+    """Provide a picklable proposal for the actual worker timeout test."""
+
+    def set_phase(self, phase):
+        self.phase = phase
+
+    def prepare_worker_runtime(self):
+        pass
+
+    def __call__(self, _position):
+        time.sleep(0.1)
+        return 1.0
+
+
 def _build_model_plugin(
     yaml_filename: str,
     *,
@@ -256,7 +270,8 @@ class TestSamplerMcmc(unittest.TestCase):
         self.assertIn("MCMC proposal completed", output)
         self.assertIn("elapsed=", output)
 
-    def test_worker_proposal_watchdog_rejects_slow_proposal(self) -> None:
+    @unittest.skipUnless(hasattr(module.signal, "setitimer"), "timer required")
+    def test_worker_timeout_is_incomplete(self) -> None:
         """A worker timeout raises typed incomplete-execution evidence."""
 
         class _SlowProposal:
@@ -286,6 +301,92 @@ class TestSamplerMcmc(unittest.TestCase):
         self.assertIn("MCMC proposal timeout", output)
         self.assertIn("phase=burn_in", output)
         self.assertIn("outcome=incomplete", output)
+
+    @unittest.skipUnless(hasattr(module.signal, "setitimer"), "timer required")
+    def test_timeout_crosses_spawned_worker_boundary(self) -> None:
+        """Worker timeout evidence survives multiprocessing serialization."""
+
+        context = module.multiprocessing_module.get_context("spawn")
+        with context.Pool(
+            processes=1,
+            initializer=module._initialize_mcmc_worker,
+            initargs=(_SlowWorkerProposal(), 0.01),
+        ) as pool:
+            with self.assertRaises(module.MCMCProposalTimeout) as caught:
+                pool.map(module._worker_log_probability, [[1.0]])
+        self.assertEqual(caught.exception.timeout_seconds, 0.01)
+        self.assertEqual(
+            caught.exception.diagnostic()["outcome"], "incomplete"
+        )
+
+    @unittest.skipUnless(hasattr(module.signal, "setitimer"), "timer required")
+    def test_spawned_timeout_makes_sampler_incomplete(self) -> None:
+        """An actual worker timeout cannot turn into a rejected proposal."""
+
+        with (
+            mock.patch.object(
+                module,
+                "_build_joint_logposterior",
+                return_value=(_SlowWorkerProposal(), None, None),
+            ),
+            mock.patch.object(
+                module, "_resolve_mcmc_pool_processes", return_value=2
+            ),
+        ):
+            result = module.sample_parameters(
+                pandas.DataFrame(),
+                _build_short_chain_plugin(),
+                n_walkers=4,
+                n_steps=1,
+                pool_size=2,
+                burn_in_steps=1,
+                display_progress=False,
+                cmb_evaluation_timeout_seconds=0.01,
+            )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["completion_state"], "incomplete")
+        self.assertIsNone(result["samples"])
+        self.assertEqual(result["failure"]["outcome"], "incomplete")
+        self.assertEqual(
+            result["ensemble_performance"]["cmb_evaluation_timeout_seconds"],
+            0.01,
+        )
+
+    def test_disabled_watchdog_does_not_install_a_timer(self) -> None:
+        """The default leaves worker evaluations free of wall-time limits."""
+
+        setting = next(
+            item
+            for item in module.SAMPLER_SETTINGS
+            if item.key == "cmb_evaluation_timeout_seconds"
+        )
+        self.assertEqual(setting.default, 0.0)
+        self.assertIn("incomplete", setting.description)
+        with (
+            mock.patch.object(
+                module, "_WORKER_LOG_PROBABILITY", return_value=2
+            ),
+            mock.patch.object(
+                module, "_WORKER_EVALUATION_TIMEOUT_SECONDS", 0.0
+            ),
+            mock.patch.object(module.signal, "signal") as install_signal,
+            mock.patch.object(
+                module.signal, "setitimer", create=True
+            ) as timer,
+        ):
+            self.assertEqual(module._worker_log_probability([1.0]), 2.0)
+        install_signal.assert_not_called()
+        timer.assert_not_called()
+
+    def test_watchdog_rejects_invalid_time_budgets(self) -> None:
+        """Invalid budgets fail before model evaluation starts."""
+
+        for value in (-1, float("nan"), float("inf"), True, "invalid", None):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "finite nonnegative"):
+                    module.sample_parameters(
+                        None, None, cmb_evaluation_timeout_seconds=value
+                    )
 
     def test_sampler_timeout_returns_explicit_incomplete_result(self) -> None:
         """A timeout cannot become an ordinary posterior rejection."""
@@ -433,12 +534,19 @@ class TestSamplerMcmc(unittest.TestCase):
             pool_size=2,
             burn_in_steps=1,
             cmb_batch_size=2,
+            cmb_evaluation_timeout_seconds=(
+                10.0 if hasattr(module.signal, "setitimer") else 0.0
+            ),
             display_progress=False,
         )
 
         self.assertTrue(result["success"])
         envelope = result["ensemble_performance"]
         self.assertEqual(envelope["cmb_batch_size"], 2)
+        self.assertEqual(
+            envelope["cmb_evaluation_timeout_seconds"],
+            10.0 if hasattr(module.signal, "setitimer") else 0.0,
+        )
         self.assertGreater(envelope["batch_count"], 0)
         self.assertGreater(envelope["batch_items"], 0)
         self.assertGreater(envelope["batch_items_per_second"], 0.0)
@@ -864,6 +972,7 @@ class TestSamplerMcmc(unittest.TestCase):
         self.assertEqual(envelope["workload"], "ensemble_mcmc")
         self.assertEqual(envelope["requested_pool_workers"], 1)
         self.assertEqual(envelope["pool_workers"], 0)
+        self.assertEqual(envelope["cmb_evaluation_timeout_seconds"], 0.0)
         self.assertGreaterEqual(envelope["cpu_count"], 1)
         self.assertFalse(envelope["oversubscribed"])
         self.assertGreaterEqual(envelope["elapsed_seconds"], 0.0)
